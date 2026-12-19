@@ -1,0 +1,306 @@
+diff --git a/nemo_rl/algorithms/grpo.py b/nemo_rl/algorithms/grpo.py
+index 76d75c824..9c053c05b 100644
+--- a/nemo_rl/algorithms/grpo.py
++++ b/nemo_rl/algorithms/grpo.py
+@@ -106,6 +106,7 @@ from nemo_rl.utils.logger import (
+ )
+ from nemo_rl.utils.memory_tracker import MemoryTracker
+ from nemo_rl.utils.nsys import maybe_gpu_profile_step
++from nemo_rl.utils import update_log
+ from nemo_rl.utils.timer import TimeoutChecker, Timer
+ from nemo_rl.utils.venvs import create_local_venv_on_each_node
+ 
+@@ -181,6 +182,9 @@ class GRPOConfig(TypedDict):
+     seed: int
+     async_grpo: NotRequired[AsyncGRPOConfig]
+     overlong_filtering: NotRequired[bool]
++    # nemo-update-log: if set, every update writes what is needed to recompute it to
++    # <update_log_dir>/step_<N>/ (see nemo_rl/utils/update_log.py)
++    update_log_dir: NotRequired[str | None]
+     # whether to enable dynamic sampling, i.e.
+     # whether to discard prompts whose rewards have zero standard deviation
+     use_dynamic_sampling: bool
+@@ -2143,6 +2147,18 @@ def grpo_train(
+     master_config: MasterConfig,
+ ) -> None:
+     """Run GRPO training algorithm."""
++    update_log_dir = master_config.grpo.get("update_log_dir")
++    if update_log_dir:
++        dtensor_cfg = master_config.policy.get("dtensor_cfg") or {}
++        if not (dtensor_cfg.get("enabled") and dtensor_cfg.get("_v2")):
++            raise ValueError(
++                "grpo.update_log_dir needs the DTensor V2 policy worker "
++                "(policy.dtensor_cfg.enabled=true, policy.dtensor_cfg._v2=true)"
++            )
++        if master_config.grpo["use_dynamic_sampling"]:
++            raise ValueError(
++                "grpo.update_log_dir does not support grpo.use_dynamic_sampling"
++            )
+     timer = Timer()
+     timeout = TimeoutChecker(
+         timeout=master_config.checkpointing["checkpoint_must_save_by"],
+@@ -2726,6 +2742,19 @@ def grpo_train(
+                     policy.prepare_for_training()  # set model train and reload optim to GPU
+                     POLICY_GENERATION_STALE = True
+ 
++                if update_log_dir:
++                    # nemo-update-log: the batch exactly as trained on, then let the workers record the update
++                    step_log_dir = update_log.step_dir(update_log_dir, total_steps + 1)
++                    update_log.save_batch(
++                        step_log_dir,
++                        train_data,
++                        step=total_steps + 1,
++                        master_config=master_config,
++                    )
++                    policy.run_all_workers_single_data(
++                        "set_update_log_dir", directory=str(step_log_dir)
++                    )
++
+                 print("▶ Training policy...", flush=True)
+                 with timer.time("policy_training"):
+                     train_results = policy.train(
+@@ -2734,6 +2763,11 @@ def grpo_train(
+                         timer=timer,
+                     )
+ 
++                if update_log_dir:
++                    policy.run_all_workers_single_data(
++                        "set_update_log_dir", directory=None
++                    )
++
+                 # Recompute KV scales after policy training if needed
+                 if sync_kv_scales:
+                     with timer.time("recompute_kv_scales"):
+@@ -3356,6 +3390,8 @@ def async_grpo_train(
+         master_config: Master configuration
+         max_trajectory_age_steps: Maximum age (in training steps) for trajectories to be used in training
+     """
++    if master_config.grpo.get("update_log_dir"):
++        raise NotImplementedError("grpo.update_log_dir is supported by synchronous GRPO only")
+     # Ensure we are running with a compatible async generation backend.
+     # Async GRPO (with in-flight weight updates) supports vLLM and Megatron;
+     # SGLang async rollouts do not support the async GRPO replay path.
+diff --git a/nemo_rl/models/policy/workers/dtensor_policy_worker_v2.py b/nemo_rl/models/policy/workers/dtensor_policy_worker_v2.py
+index 944fedc52..2f451012d 100644
+--- a/nemo_rl/models/policy/workers/dtensor_policy_worker_v2.py
++++ b/nemo_rl/models/policy/workers/dtensor_policy_worker_v2.py
+@@ -39,6 +39,7 @@ from nemo_rl.algorithms.logits_sampling_utils import TrainingSamplingParams
+ from nemo_rl.algorithms.loss.interfaces import LossFunction
+ from nemo_rl.data_plane.worker_mixin import TQWorkerMixin
+ from nemo_rl.distributed.batched_data_dict import BatchedDataDict
++from nemo_rl.utils import update_log
+ from nemo_rl.models.automodel.checkpoint import AutomodelCheckpointManager
+ from nemo_rl.models.automodel.data import (
+     check_sequence_dim,
+@@ -461,6 +462,18 @@ class DTensorPolicyWorkerV2Impl(
+             # Get data from batch and move to device
+             data = data.to("cuda")
+ 
++            # nemo-update-log: record this update (set by grpo_train through set_update_log_dir)
++            recorder = None
++            if getattr(self, "_update_log_dir", None) and not eval_mode:
++                recorder = update_log.WorkerRecorder(
++                    self._update_log_dir,
++                    model=self.model,
++                    optimizer=self.optimizer,
++                    num_global_batches=num_global_batches,
++                    max_grad_norm=self.max_grad_norm,
++                    sampling_params=self.sampling_params,
++                )
++
+             losses = []
+             all_mb_metrics = []
+             for gb_idx in range(num_global_batches):
+@@ -523,6 +536,8 @@ class DTensorPolicyWorkerV2Impl(
+                             all_mb_metrics.append(loss_metrics)
+ 
+                 grad_norm: Optional[float | torch.Tensor] = None
++                if recorder is not None:
++                    recorder.before_clipping()
+                 if not eval_mode:
+                     grad_norm = scale_grads_and_clip_grad_norm(
+                         self.max_grad_norm,
+@@ -547,6 +562,8 @@ class DTensorPolicyWorkerV2Impl(
+                     # Update parameters and the non-gradient MoE routing bias.
+                     self.optimizer.step()
+                     self._update_moe_gate_bias_if_supported()
++                    if recorder is not None:
++                        recorder.after_step(grad_norm)
+ 
+                 losses.append(torch.tensor(mb_losses).sum().item())
+ 
+@@ -1292,6 +1309,10 @@ class DTensorPolicyWorkerV2Impl(
+         torch.cuda.empty_cache()
+         return model
+ 
++    def set_update_log_dir(self, directory: Optional[str]) -> None:
++        """nemo-update-log: the next train() call records its update to `directory` (None: stop recording)."""
++        self._update_log_dir = directory
++
+     def save_checkpoint(
+         self,
+         weights_path: str,
+diff --git a/nemo_rl/utils/update_log.py b/nemo_rl/utils/update_log.py
+new file mode 100644
+index 000000000..8a3ddec37
+--- /dev/null
++++ b/nemo_rl/utils/update_log.py
+@@ -0,0 +1,158 @@
++# Added by the nemo-update-log patch (not part of upstream NeMo-RL).
++"""Logs, for every GRPO update, everything needed to recompute that update offline.
++
++Enabled by setting `grpo.update_log_dir`. Update N (the one that produces NeMo's checkpoint `step_N`) writes
++`<update_log_dir>/step_<N:06d>/`:
++
++- `batch.pt`, from the main process just before `policy.train`: every tensor of the training batch exactly as the
++  policy trains on it (input ids, lengths, token and sample masks, advantages, generation / previous / reference
++  log-probabilities), the loss config, and the policy settings the update depends on.
++- `worker.pt`, from the policy workers (gathered to rank 0): the trainable weights before and after the update, the
++  gradient before clipping, the optimizer state before the update, the optimizer hyperparameters and learning rate
++  actually used, the gradient-clipping threshold and the gradient norm NeMo computed, and the sampling parameters the
++  training log-probabilities were computed with.
++
++Tensors are saved in float32 or their own dtype, on CPU, keyed by the worker's parameter names (for a LoRA run, e.g.
++`model.layers.0.self_attn.q_proj.lora_A.weight`). Only parameters with `requires_grad` are logged, so this is meant
++for LoRA runs; full fine-tuning would write the whole model several times per update.
++
++Each update must be a single optimizer step (`policy.train_global_batch_size` equal to the batch size); otherwise
++the worker raises, because one logged gradient would not describe the update.
++"""
++
++import json
++import os
++from pathlib import Path
++from typing import Any, Optional
++
++import torch
++
++BATCH_FILE = "batch.pt"
++WORKER_FILE = "worker.pt"
++FORMAT_VERSION = 1
++
++
++def step_dir(root: str | os.PathLike, step: int) -> Path:
++    """The directory of the update that produces checkpoint `step` (1-based, as NeMo's `step_N` checkpoints)."""
++    return Path(root) / f"step_{step:06d}"
++
++
++def _plain(value: Any) -> Any:
++    """A JSON-safe copy of a config section (drops anything JSON cannot hold, as a string)."""
++    return json.loads(json.dumps(value, default=str))
++
++
++# Main process -----------------------------------------------------------------------------------------------------
++def save_batch(directory: Path, train_data, *, step: int, master_config) -> None:
++    """Write the training batch of update `step` and the config it is trained with."""
++    directory.mkdir(parents=True, exist_ok=True)
++    tensors, other_keys = {}, []
++    for key in train_data.keys():
++        value = train_data[key]
++        if isinstance(value, torch.Tensor):
++            tensors[key] = value.detach().cpu().clone()
++        else:
++            other_keys.append(key)
++    policy = master_config.policy
++    record = {
++        "format_version": FORMAT_VERSION,
++        "step": step,
++        "data": tensors,
++        "non_tensor_keys": other_keys,
++        "loss_fn": _plain(master_config.loss_fn),
++        "policy": _plain({
++            "model_name": policy["model_name"],
++            "precision": policy["precision"],
++            "train_global_batch_size": policy["train_global_batch_size"],
++            "train_micro_batch_size": policy["train_micro_batch_size"],
++            "max_grad_norm": policy.get("max_grad_norm"),
++            "optimizer": policy.get("optimizer"),
++            "generation": {k: policy["generation"].get(k) for k in ("temperature", "top_p", "top_k")}
++            if policy.get("generation") else None,
++            "lora_cfg": (policy.get("dtensor_cfg") or {}).get("lora_cfg"),
++            "hf_config_overrides": policy.get("hf_config_overrides"),
++        }),
++    }
++    torch.save(record, directory / BATCH_FILE)
++
++
++# Policy worker ----------------------------------------------------------------------------------------------------
++def _full(tensor: torch.Tensor) -> torch.Tensor:
++    """The whole tensor on CPU in float32 if floating. Collective for a DTensor: every rank must call it."""
++    from torch.distributed.tensor import DTensor
++
++    if isinstance(tensor, DTensor):
++        tensor = tensor.full_tensor()
++    tensor = tensor.detach()
++    if tensor.is_floating_point():
++        tensor = tensor.float()
++    return tensor.cpu().clone()
++
++
++def trainable(model: torch.nn.Module) -> list[tuple[str, torch.nn.Parameter]]:
++    return [(name, p) for name, p in model.named_parameters() if p.requires_grad]
++
++
++def gather_weights(model: torch.nn.Module) -> dict[str, torch.Tensor]:
++    return {name: _full(p) for name, p in trainable(model)}
++
++
++def gather_gradients(model: torch.nn.Module) -> dict[str, torch.Tensor]:
++    out = {}
++    for name, p in trainable(model):
++        if p.grad is None:
++            raise RuntimeError(f"update log: {name} has no gradient before clipping")
++        out[name] = _full(p.grad)
++    return out
++
++
++def gather_optimizer_state(optimizer: torch.optim.Optimizer, model: torch.nn.Module) -> dict[str, dict[str, torch.Tensor]]:
++    """Per trainable parameter, its optimizer state (empty before the first step)."""
++    out = {}
++    for name, p in trainable(model):
++        state = optimizer.state.get(p, {})
++        out[name] = {key: _full(value) if isinstance(value, torch.Tensor) else value for key, value in state.items()}
++    return out
++
++
++def optimizer_hyperparameters(optimizer: torch.optim.Optimizer) -> dict[str, Any]:
++    groups = []
++    for group in optimizer.param_groups:
++        groups.append({key: (float(v) if isinstance(v, torch.Tensor) else v) for key, v in group.items() if key != "params"})
++    if any(g != groups[0] for g in groups[1:]):
++        raise NotImplementedError("update log: parameter groups with different hyperparameters are not supported")
++    return {"class": f"{type(optimizer).__module__}.{type(optimizer).__qualname__}", **groups[0]}
++
++
++class WorkerRecorder:
++    """Collects one update's worker-side record during `train()`; rank 0 writes it."""
++
++    def __init__(self, directory: str, *, model: torch.nn.Module, optimizer: torch.optim.Optimizer,
++                 num_global_batches: int, max_grad_norm: Optional[float], sampling_params) -> None:
++        if num_global_batches != 1:
++            raise ValueError(
++                f"update log: this update is {num_global_batches} optimizer steps; set policy.train_global_batch_size "
++                "to the number of rollouts per update (num_prompts_per_step x num_generations_per_prompt)")
++        self.directory = Path(directory)
++        self.model, self.optimizer = model, optimizer
++        self.record: dict[str, Any] = {
++            "format_version": FORMAT_VERSION,
++            "max_grad_norm": max_grad_norm,
++            "sampling_params": None if sampling_params is None else {
++                "temperature": sampling_params.temperature, "top_p": sampling_params.top_p,
++                "top_k": sampling_params.top_k},
++            "weights_before": gather_weights(model),
++            "optimizer_state_before": gather_optimizer_state(optimizer, model),
++            "optimizer": optimizer_hyperparameters(optimizer),
++        }
++
++    def before_clipping(self) -> None:
++        self.record["gradient"] = gather_gradients(self.model)
++
++    def after_step(self, grad_norm) -> None:
++        self.record["grad_norm"] = float(grad_norm)
++        self.record["weights_after"] = gather_weights(self.model)
++        rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
++        if rank == 0:
++            self.directory.mkdir(parents=True, exist_ok=True)
++            torch.save(self.record, self.directory / WORKER_FILE)

@@ -1,0 +1,48 @@
+# The GPU test's run: NeMo-RL's own smoke recipe (Qwen3-0.6B on GSM8K) for 3 updates, with LoRA, in float32 so that
+# the reconstruction can be checked tightly. The update log directory is set on the command line
+# (grpo.update_log_dir=...). Changes from grpo_smoke.yaml:
+# - float32 training and generation (bfloat16 would leave ~1e-2 noise between NeMo's batched and our computation);
+# - LoRA on the attention and MLP projections, with the plain PyTorch LoRA kernel (use_triton: false), as the
+#   NeMo LoRA recipes for small models do;
+# - 4 prompts x 4 completions per update, trained in 4 microbatches of 4, as one optimizer step;
+# - lr 1e-4 (LoRA), keeping the stock linear warmup, so the learning rate changes at every update;
+# - no validation, checkpoints, or W&B.
+defaults: ../third_party/nemo-rl/examples/configs/grpo_smoke.yaml
+
+grpo:
+  num_prompts_per_step: 4
+  num_generations_per_prompt: 4
+  max_num_steps: 3
+  val_period: 0
+  val_at_start: false
+  val_at_end: false
+
+checkpointing:
+  enabled: false
+
+policy:
+  model_name: Qwen/Qwen3-0.6B
+  precision: float32
+  train_global_batch_size: 16  # = prompts x completions: one optimizer step per update (the log requires it)
+  train_micro_batch_size: 4
+  max_total_sequence_length: 512
+  dtensor_cfg:
+    lora_cfg:
+      enabled: true
+      match_all_linear: false
+      target_modules: ["*_proj"]
+      use_triton: false
+  sequence_packing:
+    enabled: false
+  optimizer:
+    kwargs:
+      lr: 1.0e-4
+
+logger:
+  wandb_enabled: false
+  tensorboard_enabled: false
+  monitor_gpus: false
+
+cluster:
+  gpus_per_node: 1
+  num_nodes: 1

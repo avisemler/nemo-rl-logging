@@ -1,0 +1,9 @@
+.tools/
+__pycache__/
+.pytest_cache/
+runs/
+logs/
+.env
+.env.*
+*.key
+secrets/
