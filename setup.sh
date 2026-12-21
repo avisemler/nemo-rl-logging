@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # One-time setup (safe to re-run): NeMo-RL v0.7.0 with the update-log patch applied, and NeMo's Python environment.
 #   ./setup.sh
-# Then: ./scripts/test_cpu.sh (seconds), and sbatch scripts/test_gpu.sbatch (a real 3-update GRPO run, ~15 min).
+# Then: ./scripts/test_cpu.sh (seconds), and ./scripts/test_gpu.sh (a real 3-update GRPO run, ~15 min).
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")" && pwd)
 NEMO=$ROOT/third_party/nemo-rl

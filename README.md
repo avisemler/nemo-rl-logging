@@ -9,11 +9,12 @@ selection/coupling and reports are left out; they can all be computed afterwards
 
 ## What gets logged
 
-Set `grpo.update_log_dir=<dir>`. Update N, the one that produces NeMo's checkpoint `step_N`, writes `<dir>/step_<N:06d>/`:
+Set `grpo.update_log_dir: <dir>` in the NeMo config, or `++grpo.update_log_dir=<dir>` on the command line
+(`++` because the key is not in NeMo's stock configs). Update N, the one that produces NeMo's checkpoint `step_N`, writes `<dir>/step_<N:06d>/`:
 
 | file | written by | holds |
 | --- | --- | --- |
-| `batch.pt` | the main process, just before `policy.train` | every tensor of the training batch exactly as trained on: `input_ids`, `input_lengths`, `token_mask`, `sample_mask`, `advantages`, `prev_logprobs`, `generation_logprobs`, `reference_policy_logprobs`; the loss config; the policy settings the update depends on (model, precision, batch sizes, LoRA, optimizer, clipping) |
+| `batch.pt` | the main process, just before `policy.train` | every tensor of the training batch exactly as trained on: `input_ids`, `input_lengths`, `token_mask`, `sample_mask`, `advantages`, `prev_logprobs`, `generation_logprobs`, `reference_policy_logprobs`; each rollout's reward and GRPO group (`rewards`, `group_ids`); the loss config; the policy settings the update depends on (model, precision, batch sizes, LoRA, optimizer, clipping) |
 | `worker.pt` | the policy workers, gathered to rank 0 | trainable weights before and after the update; the gradient before clipping; the AdamW state before the update; the optimizer hyperparameters and learning rate actually used; the clipping threshold and NeMo's gradient norm; the training sampling parameters |
 
 For a LoRA run on a 0.6B model this is about 100 MB per update. Only trainable parameters are logged, so the patch is
@@ -42,7 +43,7 @@ To train with logging, run NeMo as usual, from `third_party/nemo-rl` with its en
 
 ```bash
 cd third_party/nemo-rl
-uv run examples/run_grpo.py --config <your config> grpo.update_log_dir=/path/to/update_log
+uv run examples/run_grpo.py --config <your config> ++grpo.update_log_dir=/path/to/update_log
 ```
 
 ## Recomputing updates
@@ -61,7 +62,9 @@ For each update, `nemo_update_log/reconstruct.py` starts from the logged weights
 3. **Whole update.** It does the same from the recomputed gradient, which is the full reconstruction from data alone.
 
 It also checks that each update starts where the previous one ended, and that NeMo's reported gradient norm is right.
-The only part of NeMo it uses is the loss function (and its log-probability helper), so the model forward, LoRA,
+`loss_gradient(..., rows=[i])` gives rollout i's part of the gradient. NeMo's loss is a sum over rollouts with
+whole-batch normalizers, so these per-rollout gradients add up to the full gradient (checked in the CPU test).
+The only part of NeMo it uses is the loss function, so the model forward, the log-probabilities, LoRA, the
 backward pass, clipping and optimizer are all recomputed independently.
 
 It works with models that NeMo runs through their Hugging Face implementation (e.g. Qwen3, OLMo-2). For
@@ -72,9 +75,22 @@ implementation.
 ## Tests
 
 ```bash
-./scripts/test_cpu.sh            # seconds, no GPU: log format and reconstruction on a tiny model
-sbatch scripts/test_gpu.sbatch   # the real check, ~15 min on one GPU
+./scripts/test_cpu.sh                  # no GPU: log format and reconstruction on a tiny model
+modal run scripts/modal_gpu_test.py    # the real check on a Modal H100, ~15 min (both tests)
+./scripts/test_gpu.sh                  # the same on your own GPU (driver >= 580)
 ```
+
+NeMo-RL v0.7.0 is built for CUDA 13, which needs an NVIDIA driver of 580 or newer. `scripts/modal_gpu_test.py` runs the
+tests in NVIDIA's own NeMo-RL v0.7.0 container (`nvcr.io/nvidia/nemo-rl:v0.7.0`) with the patch applied by `git apply`,
+so it needs neither a local GPU nor `setup.sh`.
+
+Result of the GPU test (2026-12-19, H100, float32), relative errors per update:
+
+| update | gradient | AdamW step from NeMo's gradient | whole update from the log alone | gradient norm | starts where the last ended |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 0 | 6e-8 | 6e-8 | 8e-8 | - |
+| 2 | 1.5e-6 | 3.0e-6 | 1.2e-5 | 1e-7 | exactly |
+| 3 | 1.4e-6 | 2.4e-6 | 9.5e-6 | 1e-7 | exactly |
 
 - `tests/test_reconstruct_cpu.py`: a tiny random Qwen3 with LoRA takes three GRPO updates in a stand-in for NeMo's
   worker. The stand-in uses NeMo's loss and clipping, AdamW, and writes the log with the patched `update_log` module.
@@ -82,7 +98,7 @@ sbatch scripts/test_gpu.sbatch   # the real check, ~15 min on one GPU
   corrupted batch.
 - `tests/test_gpu_run.py`: a real NeMo-RL GRPO run (`configs/tiny_grpo_lora.yaml`: NeMo's smoke recipe, Qwen3-0.6B
   on GSM8K, LoRA, float32, 3 updates with a changing learning rate). Every update is then reconstructed and checked
-  against `reconstruct.DEFAULT_TOLERANCES`. The run, its log and `reconstruction.txt` stay in `runs/gpu-test-<job>/`.
+  against `reconstruct.DEFAULT_TOLERANCES`. The run, its log and `reconstruction.txt` stay in `runs/gpu-test-<time>/`.
 
 ## Layout
 

@@ -80,7 +80,8 @@ def stand_in_update(model, optimizer, train_data: dict, loss_fn, master_config, 
     from nemo_rl.utils import update_log
 
     directory = update_log.step_dir(log_dir, step)
-    update_log.save_batch(directory, BatchedDataDict(train_data), step=step, master_config=master_config)
+    update_log.save_batch(directory, BatchedDataDict(train_data), step=step, rewards=torch.rand(ROWS),
+                          group_ids=torch.tensor([0, 0, 0, 1, 1, 1]), master_config=master_config)
     recorder = update_log.WorkerRecorder(str(directory), model=model, optimizer=optimizer, num_global_batches=1,
                                          max_grad_norm=master_config.policy["max_grad_norm"],
                                          sampling_params=SimpleNamespace(temperature=1.0, top_p=1.0, top_k=None))
@@ -132,6 +133,7 @@ def test_log_has_every_update(logged_run):
     batch, worker = reconstruct.load_step(logged_run, 2)
     assert set(batch["data"]) >= {"input_ids", "token_mask", "sample_mask", "advantages", "prev_logprobs",
                                   "generation_logprobs", "reference_policy_logprobs"}
+    assert batch["rewards"].shape == batch["group_ids"].shape == (ROWS,)
     assert worker["optimizer_state_before"] and all(worker["optimizer_state_before"].values())
     assert set(worker["weights_before"]) == set(worker["gradient"]) == set(worker["weights_after"])
     assert all(name.endswith((".lora_A.weight", ".lora_B.weight")) for name in worker["weights_before"])
@@ -147,6 +149,17 @@ def test_reconstructs_every_update(logged_run):
         assert result.failures(tolerances) == [], result
         assert result.grad_norm is not None and not math.isnan(result.whole_update)
     assert [r.chain for r in results] == [None, 0.0, 0.0]
+
+
+def test_rollout_gradients_add_up(logged_run):
+    batch, worker = reconstruct.load_step(logged_run, 2)
+    model = reconstruct.load_model(batch["policy"], device="cpu")
+    params = reconstruct.attach_lora(model, worker["weights_before"], batch["policy"]["lora_cfg"])
+    full = reconstruct.loss_gradient(model, params, batch, worker)
+    rollouts = [reconstruct.loss_gradient(model, params, batch, worker, rows=[i]) for i in range(ROWS)]
+    names = list(full)
+    summed = {name: sum(g[name] for g in rollouts) for name in names}
+    assert reconstruct.relative_error(reconstruct._flat(summed, names), reconstruct._flat(full, names)) < 1e-6
 
 
 def test_detects_a_wrong_batch(logged_run, tmp_path):

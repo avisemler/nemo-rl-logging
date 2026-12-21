@@ -1,0 +1,1041 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NeMo-RL update log walkthrough</title>
+<meta name="claude:search" content="A block-by-block walkthrough of a small repository that patches NeMo-RL so every GRPO update logs what is needed to recompute it, and a script that reconstructs those updates. Each section shows the real code, patch hunks as coloured diffs, with an explanation in reading order. Like an annotated code review or literate-programming tour.">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600&family=JetBrains+Mono&family=Spectral:wght@500&display=swap" rel="stylesheet">
+<style>:root{color-scheme:light dark;--bg:light-dark(#fff,#0d0e18);--ink:light-dark(#14110f,#e8e8f0);--soft:light-dark(#5b5f6b,#a4a8b8);--acc:light-dark(#1d2bd8,#8f99ff);--code:light-dark(#f3f4f8,#161828);--rule:light-dark(#dcdde3,#2a2d40);--add:light-dark(#e3f6e8,#12301c);--del:light-dark(#fbe6e6,#3a1618)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16.5px/1.6 Inter,system-ui,sans-serif;overflow-x:clip}
+main,header,nav{max-width:1000px;margin:0 auto;padding:0 max(16px,4vw)}
+header{padding-top:40px}
+h1,h2,h3{font-family:Spectral,Georgia,serif;font-weight:500;line-height:1.1}
+h1{font-size:clamp(34px,5vw,50px);margin:0 0 12px}
+h2{font-size:clamp(26px,3.4vw,34px);margin:56px 0 14px;padding-top:24px;border-top:1px solid var(--rule)}
+h3{font-size:22px;margin:30px 0 8px}
+p,li{max-width:70ch}
+.lede{font-size:18px;color:var(--soft);max-width:62ch}
+a{color:var(--acc)}
+code{font:0.9em/1.5 "JetBrains Mono",ui-monospace,monospace;overflow-wrap:anywhere}
+p code,li code{background:var(--code);padding:1px 5px;border-radius:4px}
+figure.code{margin:16px 0 22px;border:1px solid var(--rule);border-radius:8px;background:var(--code)}
+figcaption{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:6px 10px 6px 14px;border-bottom:1px solid var(--rule);font-size:13.5px;color:var(--soft)}
+.copy{font:inherit;font-size:13.5px;color:var(--acc);background:none;border:1px solid var(--rule);border-radius:6px;min-height:34px;padding:0 12px;cursor:pointer}
+.copy:focus-visible{outline:2px solid var(--acc)}
+pre{margin:0;padding:12px 14px;overflow-x:auto;font-size:13.5px}
+pre code{overflow-wrap:normal;white-space:pre}
+pre .add{background:var(--add);display:inline-block;min-width:100%}
+pre .del{background:var(--del);display:inline-block;min-width:100%}
+pre .at{color:var(--acc)}
+nav{position:sticky;top:0;background:var(--bg);border-bottom:1px solid var(--rule);z-index:2}
+.scroll{display:flex;gap:18px;overflow-x:auto;padding:12px 0;font-size:14.5px;white-space:nowrap}
+.scroll a{flex:none;text-decoration:none}
+@media(max-width:900px){nav{position:static}}
+.flow{margin:28px 0 8px;color:var(--ink)}
+.flow svg{width:100%;height:auto;display:block}
+.flow rect{fill:var(--code);stroke:var(--rule);stroke-width:1.5}
+.flow .log rect{fill:var(--acc);stroke:none}
+.flow .log text{fill:var(--bg)}
+.flow text{fill:var(--ink);font:15px Inter,system-ui,sans-serif}
+.flow .t{font:600 16px Inter,system-ui,sans-serif}
+.flow .s{fill:var(--soft);font-size:13.5px}
+.flow .log .s{fill:var(--bg);opacity:.85}
+.flow path{stroke:var(--acc);stroke-width:2;fill:none;color:var(--acc)}
+footer{max-width:1000px;margin:64px auto 40px;padding:0 max(16px,4vw);color:var(--soft);font-size:14px}
+html{scroll-padding-top:72px}</style></head><body>
+<header><h1>NeMo-RL update log, block by block</h1>
+<p class="lede">How a small patch (about 60 lines in two NeMo files, plus one new 165-line module) makes NeMo-RL's GRPO trainer record every update, how that patch gets into
+NeMo, and how the record is used to redo each update offline. Every code block below is read from the repository
+files, and the patch hunks from the patch file itself.</p>
+<div class="flow"><svg viewBox="0 0 960 300" role="img" aria-label="One GRPO update: the driver saves batch.pt, the GPU workers save worker.pt, and reconstruct.py recomputes the update from both and compares">
+<defs><marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>
+<g class="box"><rect x="10" y="20" width="270" height="110" rx="10"/><text x="28" y="50" class="t">grpo_train (driver)</text>
+<text x="28" y="76">sample, score, advantages</text><text x="28" y="98">save_batch → batch.pt</text><text x="28" y="120">policy.train(...)</text></g>
+<g class="box"><rect x="10" y="170" width="270" height="115" rx="10"/><text x="28" y="200" class="t">worker train() (each GPU)</text>
+<text x="28" y="226">record weights, Adam state</text><text x="28" y="248">backward → record gradient</text><text x="28" y="270">clip, step → record weights</text></g>
+<g class="log"><rect x="360" y="70" width="230" height="160" rx="10"/><text x="378" y="102" class="t">update_log/step_N/</text>
+<text x="378" y="134">batch.pt</text><text x="378" y="160">worker.pt</text><text x="378" y="200" class="s">one folder per update</text></g>
+<g class="box"><rect x="670" y="40" width="280" height="220" rx="10"/><text x="688" y="70" class="t">reconstruct.py</text>
+<text x="688" y="104">1  gradient ≟ logged gradient</text><text x="688" y="138">2  AdamW(logged grad) ≟ step</text><text x="688" y="172">3  AdamW(our grad) ≟ step</text><text x="688" y="206">chain, gradient norm</text><text x="688" y="240" class="s">plain PyTorch + NeMo's loss</text></g>
+<path d="M145 130V170" marker-end="url(#ar)"/><path d="M280 85H355" marker-end="url(#ar)"/><path d="M280 228C320 228 320 190 355 190" marker-end="url(#ar)"/><path d="M590 150H665" marker-end="url(#ar)"/>
+</svg></div></header>
+<nav><div class="scroll"><a href="#idea">The idea</a><a href="#apply">Applying the patch</a><a href="#driver">Patch: grpo.py</a><a href="#worker">Patch: the worker</a><a href="#module">Patch: update_log.py</a><a href="#reconstruct">Reconstruction</a><a href="#cpu-test">CPU test</a><a href="#gpu-test">GPU test</a><a href="#limits">Limits</a></div></nav>
+<main><section id="idea"><h2>What the repository does, in one paragraph</h2><p>NeMo-RL's GRPO trainer takes one optimizer step per update: it samples rollouts, scores them, computes
+    advantages, then calls <code>policy.train(train_data, loss_fn)</code>, which runs forward and backward passes on
+    its GPU workers, clips the gradient and steps AdamW. Afterwards nothing of that step is kept except a jsonl of
+    the batch and occasional checkpoints. This repository adds a switch, <code>grpo.update_log_dir</code>, that
+    makes every update leave behind exactly what went into it and what came out, and a script that redoes each update
+    from that record alone and compares. If the reconstruction matches, any later analysis (per-rollout gradients,
+    projections onto behaviour directions, attributing the AdamW step) can be done offline from the log, with no
+    need to touch NeMo again.</p>
+    <p>There are three parts, read in this order below: <b>where the patch lives and how it gets applied</b>; <b>the
+    patch</b> itself (three files of NeMo-RL: two small hooks and one new module); and <b>the reconstruction</b> and
+    the <b>tests</b> that check it.</p></section><section id="apply"><h2>Where the patch lives and how it gets applied</h2><p>NeMo-RL is not copied into this repository. <code>third_party/nemo-rl</code> is a <b>git submodule</b>: the
+    outer repository records only a pointer to one NeMo-RL commit, <code>81aa43dd</code>, which is the
+    <code>v0.7.0</code> tag. Cloning with <code>--recurse-submodules</code> (or the first line of
+    <code>setup.sh</code>) checks that commit out into <code>third_party/nemo-rl</code>.</p>
+    <p>The patch is a plain <code>git diff</code> stored in <code>patches/nemo-rl-v0.7.0-update-log.patch</code>.
+    <code>setup.sh</code> applies it with <code>git -C third_party/nemo-rl apply</code>, which changes the
+    <b>working tree</b> of the submodule only: nothing is committed inside NeMo-RL, the outer repository still points
+    at the untouched v0.7.0 commit, and <code>git status</code> in the outer repository shows the submodule as
+    modified. Before applying, it asks git whether the patch is already applied (<code>apply --reverse
+    --check</code> succeeds only then), so re-running setup is safe.</p><figure class="code"><figcaption><span>setup.sh</span><button type="button" class="copy">Copy</button></figcaption><pre><code>#!/usr/bin/env bash
+# One-time setup (safe to re-run): NeMo-RL v0.7.0 with the update-log patch applied, and NeMo&#x27;s Python environment.
+#   ./setup.sh
+# Then: ./scripts/test_cpu.sh (seconds), and ./scripts/test_gpu.sh (a real 3-update GRPO run, ~15 min).
+set -euo pipefail
+ROOT=$(cd &quot;$(dirname &quot;$0&quot;)&quot; &amp;&amp; pwd)
+NEMO=$ROOT/third_party/nemo-rl
+PATCH=$ROOT/patches/nemo-rl-v0.7.0-update-log.patch
+UV_VERSION=0.11.18  # NeMo-RL v0.7.0&#x27;s Ray integration does not work with the environment layout of uv &gt;= 0.12
+
+git -C &quot;$ROOT&quot; submodule update --init third_party/nemo-rl
+git -C &quot;$NEMO&quot; submodule update --init --recursive --depth 1
+if git -C &quot;$NEMO&quot; apply --reverse --check &quot;$PATCH&quot; 2&gt;/dev/null; then
+  echo &quot;&gt;&gt; patch already applied&quot;
+else
+  git -C &quot;$NEMO&quot; apply &quot;$PATCH&quot;
+  echo &quot;&gt;&gt; applied $(basename &quot;$PATCH&quot;)&quot;
+fi
+
+if ! &quot;$ROOT/.tools/uv&quot; --version 2&gt;/dev/null | grep -q &quot;^uv 0\.11\.&quot;; then
+  curl -LsSf &quot;https://astral.sh/uv/$UV_VERSION/install.sh&quot; | env UV_INSTALL_DIR=&quot;$ROOT/.tools&quot; UV_NO_MODIFY_PATH=1 sh
+fi
+export PATH=&quot;$ROOT/.tools:$PATH&quot;
+cd &quot;$NEMO&quot;
+uv venv --allow-existing           # Python from NeMo&#x27;s .python-version
+uv sync --locked --group test       # NeMo&#x27;s base environment plus pytest; the GPU workers&#x27; environments are
+                                    # built by NeMo itself on first use (under third_party/nemo-rl/venvs)
+echo &quot;&gt;&gt; ready: $NEMO/.venv&quot;</code></pre></figure><p>Why patching the working tree is enough: <code>uv sync</code> installs NeMo-RL into its environment
+    <code>third_party/nemo-rl/.venv</code> as an <b>editable</b> package, so <code>import nemo_rl</code> reads the
+    files in <code>third_party/nemo-rl/nemo_rl/</code> directly. NeMo's Ray workers run in further environments that
+    NeMo builds on first use (<code>third_party/nemo-rl/venvs/</code>, by <code>uv sync --directory</code> on the
+    same checkout, in <code>nemo_rl/utils/venvs.py</code>), so the GPU workers import the same patched files. There is
+    no build step and no copy that could fall out of date.</p>
+    <p>uv is pinned to 0.11 in a private <code>.tools/</code> directory because NeMo-RL v0.7.0's Ray integration
+    does not work with the environment layout of newer uv. <code>scripts/env.sh</code> puts that uv and NeMo's
+    Python first on the path and this repository on <code>PYTHONPATH</code>, so the tests and
+    <code>reconstruct.py</code> run in NeMo's environment and can import both <code>nemo_rl</code> and
+    <code>nemo_update_log</code>.</p><figure class="code"><figcaption><span>scripts/env.sh</span><button type="button" class="copy">Copy</button></figcaption><pre><code># Sourced by the scripts: NeMo&#x27;s environment, this repository on the path, the private uv first.
+ROOT=$(cd &quot;$(dirname &quot;${BASH_SOURCE[0]}&quot;)/..&quot; &amp;&amp; pwd)
+export PATH=&quot;$ROOT/.tools:$ROOT/third_party/nemo-rl/.venv/bin:$PATH&quot;
+export PYTHONPATH=&quot;$ROOT${PYTHONPATH:+:$PYTHONPATH}&quot;</code></pre></figure><p>To change the patch, edit the files in <code>third_party/nemo-rl</code> and regenerate the patch file with
+    <code>git diff</code> (the README gives the exact command; <code>git add -N</code> makes the new file
+    <code>update_log.py</code> show up in the diff).</p></section><section id="driver"><h2>The patch, part 1: the training loop in grpo.py</h2><p><code>nemo_rl/algorithms/grpo.py</code> holds <code>grpo_train</code>, NeMo's synchronous GRPO loop, which
+    runs in the main (driver) process. The patch touches it in seven small places. First the import of the new
+    module, and the config key, declared next to GRPO's other optional settings. When it is unset (the default),
+    every hook below is skipped.</p><figure class="code"><figcaption><span>nemo_rl/algorithms/grpo.py — patch hunk 1 of 13 (in from nemo_rl.utils.logger import ()</span><button type="button" class="copy">Copy</button></figcaption><pre><code><span class="at">@@ -106,6 +106,7 @@ from nemo_rl.utils.logger import (</span>
+ )
+ from nemo_rl.utils.memory_tracker import MemoryTracker
+ from nemo_rl.utils.nsys import maybe_gpu_profile_step
+<span class="add">+from nemo_rl.utils import update_log</span>
+ from nemo_rl.utils.timer import TimeoutChecker, Timer
+ from nemo_rl.utils.venvs import create_local_venv_on_each_node
+ </code></pre></figure><figure class="code"><figcaption><span>nemo_rl/algorithms/grpo.py — patch hunk 2 of 13 (in class GRPOConfig(TypedDict):)</span><button type="button" class="copy">Copy</button></figcaption><pre><code><span class="at">@@ -181,6 +182,9 @@ class GRPOConfig(TypedDict):</span>
+     seed: int
+     async_grpo: NotRequired[AsyncGRPOConfig]
+     overlong_filtering: NotRequired[bool]
+<span class="add">+    # nemo-update-log: if set, every update writes what is needed to recompute it to</span>
+<span class="add">+    # &lt;update_log_dir&gt;/step_&lt;N&gt;/ (see nemo_rl/utils/update_log.py)</span>
+<span class="add">+    update_log_dir: NotRequired[str | None]</span>
+     # whether to enable dynamic sampling, i.e.
+     # whether to discard prompts whose rewards have zero standard deviation
+     use_dynamic_sampling: bool</code></pre></figure><p>At the start of <code>grpo_train</code>, two setups are refused up front rather than producing a wrong log:
+    a backend other than the DTensor V2 worker (the only worker that has the recording hooks), and dynamic
+    sampling (which can drop and refill parts of a batch, so the bookkeeping of which rollouts were trained on gets
+    harder).</p><figure class="code"><figcaption><span>nemo_rl/algorithms/grpo.py — patch hunk 3 of 13 (in def grpo_train()</span><button type="button" class="copy">Copy</button></figcaption><pre><code><span class="at">@@ -2143,6 +2147,18 @@ def grpo_train(</span>
+     master_config: MasterConfig,
+ ) -&gt; None:
+     &quot;&quot;&quot;Run GRPO training algorithm.&quot;&quot;&quot;
+<span class="add">+    update_log_dir = master_config.grpo.get(&quot;update_log_dir&quot;)</span>
+<span class="add">+    if update_log_dir:</span>
+<span class="add">+        dtensor_cfg = master_config.policy.get(&quot;dtensor_cfg&quot;) or {}</span>
+<span class="add">+        if not (dtensor_cfg.get(&quot;enabled&quot;) and dtensor_cfg.get(&quot;_v2&quot;)):</span>
+<span class="add">+            raise ValueError(</span>
+<span class="add">+                &quot;grpo.update_log_dir needs the DTensor V2 policy worker &quot;</span>
+<span class="add">+                &quot;(policy.dtensor_cfg.enabled=true, policy.dtensor_cfg._v2=true)&quot;</span>
+<span class="add">+            )</span>
+<span class="add">+        if master_config.grpo[&quot;use_dynamic_sampling&quot;]:</span>
+<span class="add">+            raise ValueError(</span>
+<span class="add">+                &quot;grpo.update_log_dir does not support grpo.use_dynamic_sampling&quot;</span>
+<span class="add">+            )</span>
+     timer = Timer()
+     timeout = TimeoutChecker(
+         timeout=master_config.checkpointing[&quot;checkpoint_must_save_by&quot;],</code></pre></figure><p>The GRPO groups. NeMo computes advantages within groups of rollouts that share a prompt, identifying the
+    prompt by its padded token ids (<code>prompt_ids_for_adv</code>) and grouping identical rows with
+    <code>torch.unique(prompts, dim=0)</code> inside the advantage estimator. Right after the advantages are
+    computed, and before NeMo deletes that tensor, the patch asks the same <code>torch.unique</code> for the inverse
+    index: one integer per rollout, equal for rollouts of the same group. This runs whether or not logging is on;
+    it is one cheap call.</p><figure class="code"><figcaption><span>nemo_rl/algorithms/grpo.py — patch hunk 4 of 13 (in def grpo_train()</span><button type="button" class="copy">Copy</button></figcaption><pre><code><span class="at">@@ -2697,6 +2713,8 @@ def grpo_train(</span>
+                         logprobs_policy=train_data[&quot;prev_logprobs&quot;],
+                         logprobs_reference=train_data.get(&quot;reference_policy_logprobs&quot;),
+                     )
+<span class="add">+                    # nemo-update-log: each rollout&#x27;s GRPO group, numbered as the advantage estimator forms them</span>
+<span class="add">+                    group_ids = torch.unique(prompt_ids_for_adv, dim=0, return_inverse=True)[1]</span>
+                     del prompt_ids_for_adv
+ 
+                     # Log rewards and advantages information</code></pre></figure><p>The main hook, around the call that does the update. Just before <code>policy.train</code>:</p>
+    <ol><li><code>step_dir</code> names the update's directory. <code>total_steps</code> counts finished updates, so
+    the update in progress is number <code>total_steps + 1</code>, the same number NeMo gives the checkpoint it
+    produces (<code>step_N</code>) and the batch file it logs (<code>train_data_step{N}.jsonl</code>).</li>
+    <li><code>save_batch</code> writes the batch exactly as it is about to be trained on, plus rewards and group
+    ids.</li>
+    <li><code>policy.run_all_workers_single_data("set_update_log_dir", directory=...)</code> calls a method by name
+    on every GPU worker (a Ray actor); it is the same mechanism NeMo provides for worker extensions. It tells the
+    workers where the next <code>train()</code> should write.</li></ol>
+    <p>Right after <code>policy.train</code> returns, the workers are told to stop recording, so nothing else that
+    calls <code>train()</code> (e.g. an evaluation pass) writes a log.</p><figure class="code"><figcaption><span>nemo_rl/algorithms/grpo.py — patch hunk 5 of 13 (in def grpo_train()</span><button type="button" class="copy">Copy</button></figcaption><pre><code><span class="at">@@ -2726,6 +2744,21 @@ def grpo_train(</span>
+                     policy.prepare_for_training()  # set model train and reload optim to GPU
+                     POLICY_GENERATION_STALE = True
+ 
+<span class="add">+                if update_log_dir:</span>
+<span class="add">+                    # nemo-update-log: the batch exactly as trained on, then let the workers record the update</span>
+<span class="add">+                    step_log_dir = update_log.step_dir(update_log_dir, total_steps + 1)</span>
+<span class="add">+                    update_log.save_batch(</span>
+<span class="add">+                        step_log_dir,</span>
+<span class="add">+                        train_data,</span>
+<span class="add">+                        step=total_steps + 1,</span>
+<span class="add">+                        rewards=rewards,</span>
+<span class="add">+                        group_ids=group_ids,</span>
+<span class="add">+                        master_config=master_config,</span>
+<span class="add">+                    )</span>
+<span class="add">+                    policy.run_all_workers_single_data(</span>
+<span class="add">+                        &quot;set_update_log_dir&quot;, directory=str(step_log_dir)</span>
+<span class="add">+                    )</span>
+<span class="add">+</span>
+                 print(&quot;▶ Training policy...&quot;, flush=True)
+                 with timer.time(&quot;policy_training&quot;):
+                     train_results = policy.train(</code></pre></figure><figure class="code"><figcaption><span>nemo_rl/algorithms/grpo.py — patch hunk 6 of 13 (in def grpo_train()</span><button type="button" class="copy">Copy</button></figcaption><pre><code><span class="at">@@ -2734,6 +2767,11 @@ def grpo_train(</span>
+                         timer=timer,
+                     )
+ 
+<span class="add">+                if update_log_dir:</span>
+<span class="add">+                    policy.run_all_workers_single_data(</span>
+<span class="add">+                        &quot;set_update_log_dir&quot;, directory=None</span>
+<span class="add">+                    )</span>
+<span class="add">+</span>
+                 # Recompute KV scales after policy training if needed
+                 if sync_kv_scales:
+                     with timer.time(&quot;recompute_kv_scales&quot;):</code></pre></figure><p>Finally, the asynchronous GRPO loop (a separate function that trains on rollouts sampled with older
+    weights) refuses the key outright: its batches mix policies, and the hooks above are not in it.</p><figure class="code"><figcaption><span>nemo_rl/algorithms/grpo.py — patch hunk 7 of 13 (in def async_grpo_train()</span><button type="button" class="copy">Copy</button></figcaption><pre><code><span class="at">@@ -3356,6 +3394,8 @@ def async_grpo_train(</span>
+         master_config: Master configuration
+         max_trajectory_age_steps: Maximum age (in training steps) for trajectories to be used in training
+     &quot;&quot;&quot;
+<span class="add">+    if master_config.grpo.get(&quot;update_log_dir&quot;):</span>
+<span class="add">+        raise NotImplementedError(&quot;grpo.update_log_dir is supported by synchronous GRPO only&quot;)</span>
+     # Ensure we are running with a compatible async generation backend.
+     # Async GRPO (with in-flight weight updates) supports vLLM and Megatron;
+     # SGLang async rollouts do not support the async GRPO replay path.</code></pre></figure></section><section id="worker"><h2>The patch, part 2: the GPU worker's train()</h2><p><code>nemo_rl/models/policy/workers/dtensor_policy_worker_v2.py</code> is the policy worker: one Ray actor
+    per GPU, holding a shard of the model under PyTorch FSDP2 (parameters are <code>DTensor</code>s, each rank
+    holding a slice). Its <code>train()</code> does one update as follows: move the batch to the GPU; for each
+    "global batch" (one optimizer step), zero the gradients, run forward and backward over the microbatches with
+    NeMo's loss, clip the gradient norm, step the optimizer; finally step the learning-rate scheduler. The patch
+    adds three hooks around that, plus a setter.</p><figure class="code"><figcaption><span>nemo_rl/models/policy/workers/dtensor_policy_worker_v2.py — patch hunk 8 of 13 (in from nemo_rl.algorithms.logits_sampling_utils import TrainingSamplingParams)</span><button type="button" class="copy">Copy</button></figcaption><pre><code><span class="at">@@ -39,6 +39,7 @@ from nemo_rl.algorithms.logits_sampling_utils import TrainingSamplingParams</span>
+ from nemo_rl.algorithms.loss.interfaces import LossFunction
+ from nemo_rl.data_plane.worker_mixin import TQWorkerMixin
+ from nemo_rl.distributed.batched_data_dict import BatchedDataDict
+<span class="add">+from nemo_rl.utils import update_log</span>
+ from nemo_rl.models.automodel.checkpoint import AutomodelCheckpointManager
+ from nemo_rl.models.automodel.data import (
+     check_sequence_dim,</code></pre></figure><p>After the batch is on the GPU and before the loop starts, a <code>WorkerRecorder</code> is created if the
+    driver set a directory and this is a real training call (<code>eval_mode</code> computes losses without
+    updating). Creating it records the weights and optimizer state <b>before</b> the update. It also checks that the
+    update is a single optimizer step (<code>num_global_batches == 1</code>): if NeMo split the batch into several
+    steps, one logged gradient would not describe the update.</p><figure class="code"><figcaption><span>nemo_rl/models/policy/workers/dtensor_policy_worker_v2.py — patch hunk 9 of 13 (in class DTensorPolicyWorkerV2Impl()</span><button type="button" class="copy">Copy</button></figcaption><pre><code><span class="at">@@ -461,6 +462,18 @@ class DTensorPolicyWorkerV2Impl(</span>
+             # Get data from batch and move to device
+             data = data.to(&quot;cuda&quot;)
+ 
+<span class="add">+            # nemo-update-log: record this update (set by grpo_train through set_update_log_dir)</span>
+<span class="add">+            recorder = None</span>
+<span class="add">+            if getattr(self, &quot;_update_log_dir&quot;, None) and not eval_mode:</span>
+<span class="add">+                recorder = update_log.WorkerRecorder(</span>
+<span class="add">+                    self._update_log_dir,</span>
+<span class="add">+                    model=self.model,</span>
+<span class="add">+                    optimizer=self.optimizer,</span>
+<span class="add">+                    num_global_batches=num_global_batches,</span>
+<span class="add">+                    max_grad_norm=self.max_grad_norm,</span>
+<span class="add">+                    sampling_params=self.sampling_params,</span>
+<span class="add">+                )</span>
+<span class="add">+</span>
+             losses = []
+             all_mb_metrics = []
+             for gb_idx in range(num_global_batches):</code></pre></figure><p>After the backward passes and before <code>scale_grads_and_clip_grad_norm</code> rescales them, the raw
+    gradient is recorded. After <code>optimizer.step()</code>, the new weights, and the gradient norm NeMo
+    computed, are recorded and written.</p><figure class="code"><figcaption><span>nemo_rl/models/policy/workers/dtensor_policy_worker_v2.py — patch hunk 10 of 13 (in class DTensorPolicyWorkerV2Impl()</span><button type="button" class="copy">Copy</button></figcaption><pre><code><span class="at">@@ -523,6 +536,8 @@ class DTensorPolicyWorkerV2Impl(</span>
+                             all_mb_metrics.append(loss_metrics)
+ 
+                 grad_norm: Optional[float | torch.Tensor] = None
+<span class="add">+                if recorder is not None:</span>
+<span class="add">+                    recorder.before_clipping()</span>
+                 if not eval_mode:
+                     grad_norm = scale_grads_and_clip_grad_norm(
+                         self.max_grad_norm,</code></pre></figure><figure class="code"><figcaption><span>nemo_rl/models/policy/workers/dtensor_policy_worker_v2.py — patch hunk 11 of 13 (in class DTensorPolicyWorkerV2Impl()</span><button type="button" class="copy">Copy</button></figcaption><pre><code><span class="at">@@ -547,6 +562,8 @@ class DTensorPolicyWorkerV2Impl(</span>
+                     # Update parameters and the non-gradient MoE routing bias.
+                     self.optimizer.step()
+                     self._update_moe_gate_bias_if_supported()
+<span class="add">+                    if recorder is not None:</span>
+<span class="add">+                        recorder.after_step(grad_norm)</span>
+ 
+                 losses.append(torch.tensor(mb_losses).sum().item())
+ </code></pre></figure><p>The setter the driver calls. It only stores the directory; <code>train()</code> reads it with
+    <code>getattr(..., None)</code>, so a worker that was never told stays silent.</p><figure class="code"><figcaption><span>nemo_rl/models/policy/workers/dtensor_policy_worker_v2.py — patch hunk 12 of 13 (in class DTensorPolicyWorkerV2Impl()</span><button type="button" class="copy">Copy</button></figcaption><pre><code><span class="at">@@ -1292,6 +1309,10 @@ class DTensorPolicyWorkerV2Impl(</span>
+         torch.cuda.empty_cache()
+         return model
+ 
+<span class="add">+    def set_update_log_dir(self, directory: Optional[str]) -&gt; None:</span>
+<span class="add">+        &quot;&quot;&quot;nemo-update-log: the next train() call records its update to `directory` (None: stop recording).&quot;&quot;&quot;</span>
+<span class="add">+        self._update_log_dir = directory</span>
+<span class="add">+</span>
+     def save_checkpoint(
+         self,
+         weights_path: str,</code></pre></figure></section><section id="module"><h2>The patch, part 3: nemo_rl/utils/update_log.py, what gets written</h2><p>The one new file of the patch. Everything about the log's contents and format is here, so the hooks above
+    stay a few lines each. Its docstring is the specification of the log:</p><figure class="code"><figcaption><span>update_log.py — module docstring</span><button type="button" class="copy">Copy</button></figcaption><pre><code>&quot;&quot;&quot;Logs, for every GRPO update, everything needed to recompute that update offline.</code></pre></figure><p>Constants and naming. <code>FORMAT_VERSION</code> goes into every record so a reader can tell formats
+    apart if the log ever changes. Directories are <code>step_000001/</code>, zero-padded so they sort.</p><figure class="code"><figcaption><span>update_log.py — naming</span><button type="button" class="copy">Copy</button></figcaption><pre><code>BATCH_FILE = &quot;batch.pt&quot;
+WORKER_FILE = &quot;worker.pt&quot;
+FORMAT_VERSION = 1
+
+def step_dir(root: str | os.PathLike, step: int) -&gt; Path:
+    &quot;&quot;&quot;The directory of the update that produces checkpoint `step` (1-based, as NeMo&#x27;s `step_N` checkpoints).&quot;&quot;&quot;
+    return Path(root) / f&quot;step_{step:06d}&quot;
+
+def _plain(value: Any) -&gt; Any:
+    &quot;&quot;&quot;A JSON-safe copy of a config section.
+
+    Pydantic configs (e.g. the loss config) become dicts; anything else JSON cannot hold becomes its string.
+    &quot;&quot;&quot;
+    return json.loads(json.dumps(value, default=lambda v: v.model_dump() if hasattr(v, &quot;model_dump&quot;) else str(v)))</code></pre></figure><p><code>_plain</code> turns a config section into plain JSON-able values (anything else becomes its string),
+    so the record can be loaded without NeMo's config classes.</p>
+    <h3>The driver's half: <code>save_batch</code></h3>
+    <p>Called in the main process. It copies every tensor field of <code>train_data</code> to CPU
+    (<code>input_ids</code>, <code>input_lengths</code>, <code>token_mask</code>, <code>sample_mask</code>,
+    <code>advantages</code>, <code>prev_logprobs</code>, <code>generation_logprobs</code>,
+    <code>reference_policy_logprobs</code>, and whatever else NeMo put there), notes the names of non-tensor fields,
+    and stores the rewards, group ids, the full loss config, and the policy settings the update depends on: model
+    name and precision (to rebuild the model), micro-batch size, clipping threshold, optimizer config, sampling
+    parameters and the LoRA config (rank, alpha, dropout).</p><figure class="code"><figcaption><span>update_log.py — save_batch</span><button type="button" class="copy">Copy</button></figcaption><pre><code># Main process -----------------------------------------------------------------------------------------------------
+def save_batch(directory: Path, train_data, *, step: int, rewards: torch.Tensor, group_ids: torch.Tensor,
+               master_config) -&gt; None:
+    &quot;&quot;&quot;Write the training batch of update `step`, its rewards and groups, and the config it is trained with.
+
+    Rollouts with the same group id share a prompt; their advantages were computed within the group.
+    &quot;&quot;&quot;
+    directory.mkdir(parents=True, exist_ok=True)
+    tensors, other_keys = {}, []
+    for key in train_data.keys():
+        value = train_data[key]
+        if isinstance(value, torch.Tensor):
+            tensors[key] = value.detach().cpu().clone()
+        else:
+            other_keys.append(key)
+    policy = master_config.policy
+    record = {
+        &quot;format_version&quot;: FORMAT_VERSION,
+        &quot;step&quot;: step,
+        &quot;data&quot;: tensors,
+        &quot;rewards&quot;: rewards.detach().cpu().clone(),
+        &quot;group_ids&quot;: group_ids.detach().cpu().clone(),
+        &quot;non_tensor_keys&quot;: other_keys,
+        &quot;loss_fn&quot;: _plain(master_config.loss_fn),
+        &quot;policy&quot;: _plain({
+            &quot;model_name&quot;: policy[&quot;model_name&quot;],
+            &quot;precision&quot;: policy[&quot;precision&quot;],
+            &quot;train_global_batch_size&quot;: policy[&quot;train_global_batch_size&quot;],
+            &quot;train_micro_batch_size&quot;: policy[&quot;train_micro_batch_size&quot;],
+            &quot;max_grad_norm&quot;: policy.get(&quot;max_grad_norm&quot;),
+            &quot;optimizer&quot;: policy.get(&quot;optimizer&quot;),
+            &quot;generation&quot;: {k: policy[&quot;generation&quot;].get(k) for k in (&quot;temperature&quot;, &quot;top_p&quot;, &quot;top_k&quot;)}
+            if policy.get(&quot;generation&quot;) else None,
+            &quot;lora_cfg&quot;: (policy.get(&quot;dtensor_cfg&quot;) or {}).get(&quot;lora_cfg&quot;),
+            &quot;hf_config_overrides&quot;: policy.get(&quot;hf_config_overrides&quot;),
+        }),
+    }
+    torch.save(record, directory / BATCH_FILE)</code></pre></figure><h3>The worker's half: gathering sharded tensors</h3>
+    <p>On a worker, each parameter, gradient and optimizer moment is a <code>DTensor</code>: a slice per GPU.
+    <code>full_tensor()</code> reassembles the whole tensor, and it is a <b>collective</b> operation: every rank must
+    call it at the same point, or the job hangs. That is why the recorder gathers on every rank and only rank 0
+    writes the file. Everything is converted to float32 on CPU.</p><figure class="code"><figcaption><span>update_log.py — _full</span><button type="button" class="copy">Copy</button></figcaption><pre><code># Policy worker ----------------------------------------------------------------------------------------------------
+def _full(tensor: torch.Tensor) -&gt; torch.Tensor:
+    &quot;&quot;&quot;The whole tensor on CPU in float32 if floating. Collective for a DTensor: every rank must call it.&quot;&quot;&quot;
+    from torch.distributed.tensor import DTensor
+
+    if isinstance(tensor, DTensor):
+        tensor = tensor.full_tensor()
+    tensor = tensor.detach()
+    if tensor.is_floating_point():
+        tensor = tensor.float()
+    return tensor.cpu().clone()</code></pre></figure><p>Only parameters with <code>requires_grad</code> are logged: with LoRA, that is the adapter matrices, named
+    like <code>model.layers.0.self_attn.q_proj.lora_A.weight</code>. The base model is frozen and never changes, so
+    it is not logged (the reconstruction reloads it from Hugging Face). Gradients must exist for every trainable
+    parameter at the moment they are read. The optimizer state is read from <code>optimizer.state</code>, keyed by
+    parameter; it is empty before the first step, which is how the reconstruction knows to start AdamW fresh.</p><figure class="code"><figcaption><span>update_log.py — gathering</span><button type="button" class="copy">Copy</button></figcaption><pre><code>def trainable(model: torch.nn.Module) -&gt; list[tuple[str, torch.nn.Parameter]]:
+    return [(name, p) for name, p in model.named_parameters() if p.requires_grad]
+
+
+def gather_weights(model: torch.nn.Module) -&gt; dict[str, torch.Tensor]:
+    return {name: _full(p) for name, p in trainable(model)}
+
+
+def gather_gradients(model: torch.nn.Module) -&gt; dict[str, torch.Tensor]:
+    out = {}
+    for name, p in trainable(model):
+        if p.grad is None:
+            raise RuntimeError(f&quot;update log: {name} has no gradient before clipping&quot;)
+        out[name] = _full(p.grad)
+    return out
+
+
+def gather_optimizer_state(optimizer: torch.optim.Optimizer, model: torch.nn.Module) -&gt; dict[str, dict[str, torch.Tensor]]:
+    &quot;&quot;&quot;Per trainable parameter, its optimizer state (empty before the first step).&quot;&quot;&quot;
+    out = {}
+    for name, p in trainable(model):
+        state = optimizer.state.get(p, {})
+        out[name] = {key: _full(value) if isinstance(value, torch.Tensor) else value for key, value in state.items()}
+    return out</code></pre></figure><p>The optimizer's hyperparameters (learning rate as currently set by the scheduler, betas, eps, weight decay,
+    and flags) come from its parameter group, together with its class name. Several groups with different settings
+    are refused, since the reconstruction applies one set.</p><figure class="code"><figcaption><span>update_log.py — optimizer_hyperparameters</span><button type="button" class="copy">Copy</button></figcaption><pre><code>def optimizer_hyperparameters(optimizer: torch.optim.Optimizer) -&gt; dict[str, Any]:
+    groups = []
+    for group in optimizer.param_groups:
+        groups.append({key: (float(v) if isinstance(v, torch.Tensor) else v) for key, v in group.items() if key != &quot;params&quot;})
+    if any(g != groups[0] for g in groups[1:]):
+        raise NotImplementedError(&quot;update log: parameter groups with different hyperparameters are not supported&quot;)
+    return {&quot;class&quot;: f&quot;{type(optimizer).__module__}.{type(optimizer).__qualname__}&quot;, **groups[0]}</code></pre></figure><h3>WorkerRecorder: one update's record</h3>
+    <p>The three moments of one update, matching the three hooks in <code>train()</code>: construction (weights and
+    optimizer state before, hyperparameters, clipping threshold, sampling parameters), <code>before_clipping</code>
+    (the raw gradient) and <code>after_step</code> (NeMo's gradient norm, the weights after, then rank 0 writes
+    <code>worker.pt</code>).</p><figure class="code"><figcaption><span>update_log.py — WorkerRecorder</span><button type="button" class="copy">Copy</button></figcaption><pre><code>class WorkerRecorder:
+    &quot;&quot;&quot;Collects one update&#x27;s worker-side record during `train()`; rank 0 writes it.&quot;&quot;&quot;
+
+    def __init__(self, directory: str, *, model: torch.nn.Module, optimizer: torch.optim.Optimizer,
+                 num_global_batches: int, max_grad_norm: Optional[float], sampling_params) -&gt; None:
+        if num_global_batches != 1:
+            raise ValueError(
+                f&quot;update log: this update is {num_global_batches} optimizer steps; set policy.train_global_batch_size &quot;
+                &quot;to the number of rollouts per update (num_prompts_per_step x num_generations_per_prompt)&quot;)
+        self.directory = Path(directory)
+        self.model, self.optimizer = model, optimizer
+        self.record: dict[str, Any] = {
+            &quot;format_version&quot;: FORMAT_VERSION,
+            &quot;max_grad_norm&quot;: max_grad_norm,
+            &quot;sampling_params&quot;: None if sampling_params is None else {
+                &quot;temperature&quot;: sampling_params.temperature, &quot;top_p&quot;: sampling_params.top_p,
+                &quot;top_k&quot;: sampling_params.top_k},
+            &quot;weights_before&quot;: gather_weights(model),
+            &quot;optimizer_state_before&quot;: gather_optimizer_state(optimizer, model),
+            &quot;optimizer&quot;: optimizer_hyperparameters(optimizer),
+        }
+
+    def before_clipping(self) -&gt; None:
+        self.record[&quot;gradient&quot;] = gather_gradients(self.model)
+
+    def after_step(self, grad_norm) -&gt; None:
+        self.record[&quot;grad_norm&quot;] = float(grad_norm)
+        self.record[&quot;weights_after&quot;] = gather_weights(self.model)
+        rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+        if rank == 0:
+            self.directory.mkdir(parents=True, exist_ok=True)
+            torch.save(self.record, self.directory / WORKER_FILE)</code></pre></figure></section><section id="reconstruct"><h2>Redoing an update from the log: nemo_update_log/reconstruct.py</h2><p>This file is not part of the patch; it lives in this repository and runs in NeMo's Python environment. It
+    uses NeMo for one thing only, the loss function, because the loss is the definition of what is being optimized.
+    Everything else (the model forward, the token log-probabilities, LoRA, the backward pass, clipping, AdamW) is recomputed with plain PyTorch and Hugging Face, independently of NeMo's
+    training code. The docstring says what is compared:</p><figure class="code"><figcaption><span>reconstruct.py — module docstring</span><button type="button" class="copy">Copy</button></figcaption><pre><code>&quot;&quot;&quot;Recomputes logged NeMo-RL GRPO updates and compares them with what NeMo did.</code></pre></figure><p>Constants. The tolerances are relative errors above which <code>--check</code> fails; they assume a
+    float32 run. "chain" is an exact match.</p><figure class="code"><figcaption><span>reconstruct.py — constants</span><button type="button" class="copy">Copy</button></figcaption><pre><code>BATCH_FILE, WORKER_FILE = &quot;batch.pt&quot;, &quot;worker.pt&quot;
+_STEP = re.compile(r&quot;^step_(\d+)$&quot;)
+_LORA = re.compile(r&quot;^(?P&lt;module&gt;.+)\.lora_(?P&lt;which&gt;[AB])\.weight$&quot;)
+
+# Relative errors above which `--check` fails. The defaults suit a float32 run; bfloat16 runs need looser ones.
+DEFAULT_TOLERANCES = {&quot;gradient&quot;: 1e-3, &quot;optimizer_step&quot;: 1e-5, &quot;whole_update&quot;: 1e-3, &quot;chain&quot;: 0.0, &quot;grad_norm&quot;: 1e-4}</code></pre></figure><h3>Reading the log</h3><figure class="code"><figcaption><span>reconstruct.py — reading</span><button type="button" class="copy">Copy</button></figcaption><pre><code># Reading the log --------------------------------------------------------------------------------------------------
+def steps(log_dir: Path) -&gt; list[int]:
+    found = sorted(int(m.group(1)) for p in Path(log_dir).iterdir() if (m := _STEP.match(p.name)))
+    if not found:
+        raise FileNotFoundError(f&quot;no step_&lt;N&gt; directories in {log_dir}&quot;)
+    return found
+
+
+def load_step(log_dir: Path, step: int) -&gt; tuple[dict, dict]:
+    directory = Path(log_dir) / f&quot;step_{step:06d}&quot;
+    batch = torch.load(directory / BATCH_FILE, map_location=&quot;cpu&quot;, weights_only=False)
+    worker = torch.load(directory / WORKER_FILE, map_location=&quot;cpu&quot;, weights_only=False)
+    return batch, worker</code></pre></figure><h3>Rebuilding the model</h3>
+    <p>NeMo's LoRA (from its Automodel library) computes <code>y = base(x) + (alpha / rank) · B(A(x))</code> with no
+    dropout. <code>LoRALinear</code> is that, written out: it wraps the original frozen <code>nn.Linear</code> and
+    holds A and B as parameters.</p><figure class="code"><figcaption><span>reconstruct.py — LoRALinear</span><button type="button" class="copy">Copy</button></figcaption><pre><code># The model with LoRA ----------------------------------------------------------------------------------------------
+class LoRALinear(torch.nn.Module):
+    &quot;&quot;&quot;y = base(x) + scale * B(A(x)), the LoRA NeMo&#x27;s Automodel uses (scale = alpha / rank, no dropout).&quot;&quot;&quot;
+
+    def __init__(self, base: torch.nn.Linear, a: torch.Tensor, b: torch.Tensor, scale: float) -&gt; None:
+        super().__init__()
+        self.base = base
+        self.lora_A = torch.nn.Parameter(a.clone())
+        self.lora_B = torch.nn.Parameter(b.clone())
+        self.scale = scale
+
+    def forward(self, x: torch.Tensor) -&gt; torch.Tensor:
+        lora = torch.nn.functional.linear(torch.nn.functional.linear(x.to(self.lora_A.dtype), self.lora_A), self.lora_B)
+        return self.base(x) + (self.scale * lora).to(x.dtype)</code></pre></figure><p><code>load_model</code> loads the base model from Hugging Face in the precision of the run, with any config
+    overrides NeMo applied, and freezes it. <code>attach_lora</code> reads the logged parameter names, finds the
+    linear layer each pair belongs to (<code>...q_proj.lora_A.weight</code> belongs to <code>...q_proj</code>) and
+    swaps that layer for a <code>LoRALinear</code>. This only works when NeMo used the Hugging Face implementation of
+    the architecture, so the module names agree; if a name points at something that is not a linear layer, it stops
+    and says so. <code>set_lora</code> loads a given update's starting weights into the adapters.</p><figure class="code"><figcaption><span>reconstruct.py — model</span><button type="button" class="copy">Copy</button></figcaption><pre><code>def load_model(policy: dict, *, device: str, dtype: torch.dtype | None = None) -&gt; torch.nn.Module:
+    from transformers import AutoConfig, AutoModelForCausalLM
+
+    dtype = dtype or getattr(torch, policy[&quot;precision&quot;])
+    config = AutoConfig.from_pretrained(policy[&quot;model_name&quot;])
+    for key, value in (policy.get(&quot;hf_config_overrides&quot;) or {}).items():
+        setattr(config, key, value)
+    model = AutoModelForCausalLM.from_pretrained(policy[&quot;model_name&quot;], config=config, torch_dtype=dtype,
+                                                 attn_implementation=&quot;sdpa&quot;)
+    model.requires_grad_(False)
+    return model.to(device).eval()
+
+
+def attach_lora(model: torch.nn.Module, weights: dict[str, torch.Tensor], lora_cfg: dict) -&gt; dict[str, torch.nn.Parameter]:
+    &quot;&quot;&quot;Replace each linear layer named in `weights` by a LoRALinear holding those weights. Returns the LoRA
+    parameters under the logged names. Every logged weight must be a LoRA weight of a linear layer.&quot;&quot;&quot;
+    if lora_cfg.get(&quot;dropout&quot;, 0.0):
+        raise NotImplementedError(&quot;LoRA dropout makes the gradient random; the log cannot reproduce it&quot;)
+    scale = lora_cfg[&quot;alpha&quot;] / lora_cfg[&quot;dim&quot;]
+    modules: dict[str, dict[str, torch.Tensor]] = {}
+    for name, value in weights.items():
+        match = _LORA.match(name)
+        if match is None:
+            raise NotImplementedError(f&quot;{name}: only LoRA weights are supported&quot;)
+        modules.setdefault(match[&quot;module&quot;], {})[match[&quot;which&quot;]] = value
+    params = {}
+    device = next(model.parameters()).device
+    for path, pair in modules.items():
+        parent_path, _, child = path.rpartition(&quot;.&quot;)
+        parent = model.get_submodule(parent_path)
+        base = getattr(parent, child)
+        if not isinstance(base, torch.nn.Linear):
+            raise TypeError(f&quot;{path} is a {type(base).__name__}, not a linear layer: does NeMo use its own model &quot;
+                            &quot;implementation for this architecture? (try policy.dtensor_cfg.automodel_kwargs.force_hf)&quot;)
+        lora = LoRALinear(base, pair[&quot;A&quot;].to(device), pair[&quot;B&quot;].to(device), scale)
+        setattr(parent, child, lora)
+        params[f&quot;{path}.lora_A.weight&quot;] = lora.lora_A
+        params[f&quot;{path}.lora_B.weight&quot;] = lora.lora_B
+    return params
+
+
+def set_lora(params: dict[str, torch.nn.Parameter], weights: dict[str, torch.Tensor]) -&gt; None:
+    with torch.no_grad():
+        for name, p in params.items():
+            p.copy_(weights[name])</code></pre></figure><h3>1. The gradient</h3>
+    <p>This mirrors one global batch of NeMo's <code>train()</code>. The normalizers are computed exactly as NeMo's
+    <code>process_global_batch</code> does, over the whole batch: the number of valid samples and of valid loss
+    tokens. Then, microbatch by microbatch: a forward pass with the inputs NeMo uses for unpacked batches (an all-ones
+    attention mask, positions 0..T-1), temperature scaling of the logits if sampling used a temperature,
+    the log-probability of each sampled token (log-softmax, then pick the token; position k predicts token k+1), NeMo's
+    <code>ClippedPGLossFn</code>, backward. Because the loss is normalized by whole-batch counts, gradients of
+    microbatches simply add up.</p>
+    <p>The same fact gives per-rollout gradients: the loss is a sum of one term per rollout, so with
+    <code>rows=[i]</code> the function keeps the whole-batch normalizers but evaluates only rollout i, and the
+    per-rollout gradients add up to the full one.</p><figure class="code"><figcaption><span>reconstruct.py — loss_gradient</span><button type="button" class="copy">Copy</button></figcaption><pre><code># 1. the gradient --------------------------------------------------------------------------------------------------
+def loss_gradient(model: torch.nn.Module, params: dict[str, torch.nn.Parameter], batch: dict, worker: dict, *,
+                  rows: list[int] | None = None, micro_batch_size: int | None = None) -&gt; dict[str, torch.Tensor]:
+    &quot;&quot;&quot;The gradient of NeMo&#x27;s loss on the logged batch, at the model&#x27;s current LoRA weights, float32 on CPU.
+
+    With `rows`, only those rollouts&#x27; part of the loss: the loss is a sum over rollouts with whole-batch normalizers,
+    so the per-rollout gradients (`rows=[i]` for each i) add up to the full gradient.&quot;&quot;&quot;
+    from nemo_rl.algorithms.loss.loss_functions import ClippedPGLossConfig, ClippedPGLossFn
+    from nemo_rl.distributed.batched_data_dict import BatchedDataDict
+
+    device = next(model.parameters()).device
+    loss_fn = ClippedPGLossFn(ClippedPGLossConfig(**batch[&quot;loss_fn&quot;]))
+    sampling = worker.get(&quot;sampling_params&quot;) or {}
+    if sampling.get(&quot;top_k&quot;) not in (None, -1) or sampling.get(&quot;top_p&quot;, 1.0) != 1.0:
+        raise NotImplementedError(&quot;top-k / top-p sampling: the training log-probabilities would need NeMo&#x27;s filtering&quot;)
+    temperature = sampling.get(&quot;temperature&quot;, 1.0)
+    data = {key: value.to(device) for key, value in batch[&quot;data&quot;].items()}
+    # NeMo&#x27;s normalizers for one global batch (nemo_rl/models/automodel/data.py: process_global_batch)
+    global_valid_seqs = data[&quot;sample_mask&quot;].sum()
+    global_valid_toks = (data[&quot;token_mask&quot;][:, 1:] * data[&quot;sample_mask&quot;].unsqueeze(-1)).sum()
+    if rows is not None:
+        data = {key: value[rows] for key, value in data.items()}
+
+    size = micro_batch_size or batch[&quot;policy&quot;][&quot;train_micro_batch_size&quot;]
+    for p in params.values():
+        p.grad = None
+    for start in range(0, data[&quot;input_ids&quot;].shape[0], size):
+        micro = BatchedDataDict({key: value[start:start + size] for key, value in data.items()})
+        input_ids = micro[&quot;input_ids&quot;]
+        positions = torch.arange(input_ids.shape[1], device=device).expand_as(input_ids)
+        logits = model(input_ids=input_ids, attention_mask=torch.ones_like(input_ids), position_ids=positions,
+                       use_cache=False).logits
+        logits = logits[:, :-1].float() / temperature  # NeMo scales by the temperature before the loss
+        logprobs = logits.log_softmax(-1).gather(-1, input_ids[:, 1:, None])[..., 0]  # position k predicts token k+1
+        loss, _ = loss_fn(next_token_logprobs=logprobs, data=micro, global_valid_seqs=global_valid_seqs,
+                          global_valid_toks=global_valid_toks)
+        loss.backward()  # the loss is already normalized by whole-batch counts: microbatch gradients add up
+    return {name: p.grad.detach().float().cpu().clone() for name, p in params.items()}</code></pre></figure><h3>2. The optimizer step</h3>
+    <p>Given a gradient, redo what <code>train()</code> does after the backward pass: clip to the logged threshold
+    (with <code>torch.nn.utils.clip_grad_norm_</code>, which also returns the norm before clipping), then one
+    <code>torch.optim.AdamW</code> step from the logged state with the logged hyperparameters. It works in float32,
+    like NeMo: one update changes each weight by only about 1e-5, so NeMo's rounding of the new weights to float32
+    is itself about 1e-4 of the update where weights are large, and a float64 replay would miss it.</p><figure class="code"><figcaption><span>reconstruct.py — optimizer_step</span><button type="button" class="copy">Copy</button></figcaption><pre><code># 2. the optimizer step --------------------------------------------------------------------------------------------
+_ADAMW_ARGS = (&quot;lr&quot;, &quot;betas&quot;, &quot;eps&quot;, &quot;weight_decay&quot;, &quot;amsgrad&quot;, &quot;maximize&quot;)
+
+
+def optimizer_step(weights: dict[str, torch.Tensor], state: dict[str, dict], gradient: dict[str, torch.Tensor],
+                   hyper: dict, max_grad_norm: float | None) -&gt; tuple[dict[str, torch.Tensor], float]:
+    &quot;&quot;&quot;Clip `gradient` to `max_grad_norm` (as torch.nn.utils.clip_grad_norm_) and take one AdamW step from
+    `weights` with optimizer state `state` (empty for the first step). Returns (new weights, norm before clipping).
+
+    Computed in the logged weights&#x27; own dtype (float32), as NeMo&#x27;s optimizer does. That matters: an update is about
+    1e-5 per weight, so NeMo rounding the new weights to float32 already changes the update by about 1e-4 relative
+    where the weights are large (LoRA&#x27;s A matrices); a float64 step would not reproduce that rounding.&quot;&quot;&quot;
+    if hyper[&quot;class&quot;].rsplit(&quot;.&quot;, 1)[-1] != &quot;AdamW&quot;:
+        raise NotImplementedError(f&quot;optimizer {hyper[&#x27;class&#x27;]}: only AdamW is supported&quot;)
+    names = list(weights)
+    params = [torch.nn.Parameter(weights[n].clone()) for n in names]
+    for p, n in zip(params, names, strict=True):
+        p.grad = gradient[n].to(p.dtype).clone()
+    norm = float(torch.nn.utils.clip_grad_norm_(params, max_grad_norm if max_grad_norm is not None else math.inf))
+    kwargs = {key: hyper[key] for key in _ADAMW_ARGS if key in hyper}
+    kwargs[&quot;betas&quot;] = tuple(kwargs.get(&quot;betas&quot;, (0.9, 0.999)))
+    optimizer = torch.optim.AdamW(params, **kwargs)
+    for p, n in zip(params, names, strict=True):
+        if state[n]:
+            optimizer.state[p] = {k: v.clone() if isinstance(v, torch.Tensor) else v for k, v in state[n].items()}
+    optimizer.step()
+    return {n: p.detach() for n, p in zip(names, params, strict=True)}, norm</code></pre></figure><h3>Comparing</h3>
+    <p>All comparisons are on the whole trainable vector, flattened. Relative error is
+    ‖got − want‖ / ‖want‖. For the step, the comparison is on the <b>change</b> in weights (after − before), not on
+    the weights themselves: weights are large and their change tiny, so comparing weights would hide errors in the
+    step.</p><figure class="code"><figcaption><span>reconstruct.py — comparisons</span><button type="button" class="copy">Copy</button></figcaption><pre><code># Comparing --------------------------------------------------------------------------------------------------------
+def _flat(tensors: dict[str, torch.Tensor], names) -&gt; torch.Tensor:
+    return torch.cat([tensors[n].double().reshape(-1) for n in names])
+
+
+def relative_error(got: torch.Tensor, want: torch.Tensor) -&gt; float:
+    return float((got - want).norm() / want.norm().clamp_min(1e-30))
+
+
+def cosine(a: torch.Tensor, b: torch.Tensor) -&gt; float:
+    return float(a @ b / (a.norm() * b.norm()).clamp_min(1e-30))</code></pre></figure><p><code>StepResult</code> holds one update's numbers; <code>failures</code> lists those above their
+    tolerance. <code>reconstruct_step</code> runs everything for one update: the recomputed gradient against NeMo's;
+    AdamW from NeMo's own gradient against NeMo's step (does the optimizer part match on its own?); AdamW from the
+    recomputed gradient against NeMo's step (the whole update from data alone); the gradient norm; and the "chain":
+    this update must start exactly where the previous one ended.</p><figure class="code"><figcaption><span>reconstruct.py — one update</span><button type="button" class="copy">Copy</button></figcaption><pre><code>@dataclass
+class StepResult:
+    step: int
+    gradient: float  # relative error, recomputed vs logged gradient
+    gradient_cosine: float
+    optimizer_step: float  # relative error of the update (after - before), AdamW from the logged gradient
+    whole_update: float  # relative error of the update, AdamW from the recomputed gradient
+    whole_update_cosine: float
+    grad_norm: float  # relative error, norm of the logged gradient vs NeMo&#x27;s reported norm
+    chain: float | None  # max |weights_before(step) - weights_after(step - 1)|, None for the first logged step
+
+    def failures(self, tolerances: dict[str, float]) -&gt; list[str]:
+        out = [f&quot;{key} {getattr(self, key):.2e} &gt; {limit:.0e}&quot; for key, limit in tolerances.items()
+               if getattr(self, key) is not None and getattr(self, key) &gt; limit]
+        return out
+
+
+def reconstruct_step(model, params, batch: dict, worker: dict, *, previous_after: dict | None = None) -&gt; StepResult:
+    names = list(worker[&quot;weights_before&quot;])
+    before, after = worker[&quot;weights_before&quot;], worker[&quot;weights_after&quot;]
+    set_lora(params, before)
+    gradient = loss_gradient(model, params, batch, worker)
+    max_norm = worker[&quot;max_grad_norm&quot;]
+    from_logged, logged_norm = optimizer_step(before, worker[&quot;optimizer_state_before&quot;], worker[&quot;gradient&quot;],
+                                              worker[&quot;optimizer&quot;], max_norm)
+    from_recomputed, _ = optimizer_step(before, worker[&quot;optimizer_state_before&quot;], gradient, worker[&quot;optimizer&quot;], max_norm)
+    delta = _flat(after, names) - _flat(before, names)
+    chain = None
+    if previous_after is not None:
+        chain = max(float((before[n] - previous_after[n]).abs().max()) for n in names)
+    return StepResult(
+        step=batch[&quot;step&quot;],
+        gradient=relative_error(_flat(gradient, names), _flat(worker[&quot;gradient&quot;], names)),
+        gradient_cosine=cosine(_flat(gradient, names), _flat(worker[&quot;gradient&quot;], names)),
+        optimizer_step=relative_error(_flat(from_logged, names) - _flat(before, names), delta),
+        whole_update=relative_error(_flat(from_recomputed, names) - _flat(before, names), delta),
+        whole_update_cosine=cosine(_flat(from_recomputed, names) - _flat(before, names), delta),
+        grad_norm=abs(logged_norm - worker[&quot;grad_norm&quot;]) / max(worker[&quot;grad_norm&quot;], 1e-30),
+        chain=chain,
+    )</code></pre></figure><p>The loop over updates loads the model once, and the command-line entry point prints a table and, with
+    <code>--check</code>, exits non-zero if anything is out of tolerance.</p><figure class="code"><figcaption><span>reconstruct.py — running</span><button type="button" class="copy">Copy</button></figcaption><pre><code>def reconstruct(log_dir: Path, *, step_numbers: list[int] | None = None, device: str = &quot;cpu&quot;,
+                dtype: torch.dtype | None = None) -&gt; list[StepResult]:
+    step_numbers = step_numbers or steps(log_dir)
+    model = params = None
+    results, previous = [], None
+    for step in step_numbers:
+        batch, worker = load_step(log_dir, step)
+        if model is None:
+            model = load_model(batch[&quot;policy&quot;], device=device, dtype=dtype)
+            params = attach_lora(model, worker[&quot;weights_before&quot;], batch[&quot;policy&quot;][&quot;lora_cfg&quot;])
+        results.append(reconstruct_step(model, params, batch, worker, previous_after=previous))
+        previous = worker[&quot;weights_after&quot;] if step + 1 in step_numbers else None
+    return results
+
+
+def format_table(results: list[StepResult]) -&gt; str:
+    lines = [&quot;step  gradient (rel err, cos)   AdamW from logged grad   whole update (rel err, cos)   grad norm   chain&quot;]
+    for r in results:
+        chain = &quot;-&quot; if r.chain is None else f&quot;{r.chain:.1e}&quot;
+        lines.append(f&quot;{r.step:&gt;4}  {r.gradient:9.2e} {r.gradient_cosine:.8f}   {r.optimizer_step:12.2e}&quot;
+                     f&quot;            {r.whole_update:9.2e} {r.whole_update_cosine:.8f}      {r.grad_norm:8.1e}   {chain}&quot;)
+    return &quot;\n&quot;.join(lines)
+
+
+def main(argv: list[str] | None = None) -&gt; int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument(&quot;log_dir&quot;, type=Path)
+    parser.add_argument(&quot;--steps&quot;, type=int, nargs=&quot;*&quot;)
+    parser.add_argument(&quot;--device&quot;, default=&quot;cuda&quot; if torch.cuda.is_available() else &quot;cpu&quot;)
+    parser.add_argument(&quot;--check&quot;, action=&quot;store_true&quot;, help=&quot;exit 1 if any error exceeds the float32 tolerances&quot;)
+    args = parser.parse_args(argv)
+    results = reconstruct(args.log_dir, step_numbers=args.steps, device=args.device)
+    print(format_table(results))
+    if args.check:
+        failures = [f&quot;step {r.step}: {f}&quot; for r in results for f in r.failures(DEFAULT_TOLERANCES)]
+        print(&quot;\n&quot;.join(failures) if failures else &quot;all updates reconstructed within tolerance&quot;)
+        return 1 if failures else 0
+    return 0</code></pre></figure></section><section id="cpu-test"><h2>Test 1: the CPU test, tests/test_reconstruct_cpu.py</h2><p>Seconds, no GPU, no Ray. It checks that the log format and the reconstruction fit together, on a tiny
+    random Qwen3 model. A stand-in for NeMo's worker takes three updates and writes its log with the patched
+    <code>update_log</code> module, the same functions the real worker calls. The stand-in is deliberately written
+    differently from <code>reconstruct.py</code> so they do not share a mistake: LoRA comes from forward hooks,
+    log-probabilities are computed by hand, and AdamW runs in float32. What it cannot show is that the stand-in
+    behaves like NeMo's real worker; that is the GPU test's job.</p><figure class="code"><figcaption><span>test_reconstruct_cpu.py — docstring</span><button type="button" class="copy">Copy</button></figcaption><pre><code>&quot;&quot;&quot;CPU check of the log format and the reconstruction, without GPUs or Ray (seconds).</code></pre></figure><p>The tiny model and its LoRA. <code>add_lora</code> attaches <code>lora_A</code> and <code>lora_B</code> as
+    child modules of each projection, so their parameter names are exactly Automodel's
+    (<code>...q_proj.lora_A.weight</code>), and adds their contribution through a forward hook. B starts non-zero so
+    that A gets a gradient too.</p><figure class="code"><figcaption><span>test_reconstruct_cpu.py — model</span><button type="button" class="copy">Copy</button></figcaption><pre><code>def tiny_model(directory: Path) -&gt; str:
+    from transformers import AutoModelForCausalLM, Qwen3Config
+
+    torch.manual_seed(0)
+    config = Qwen3Config(vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=2,
+                         num_attention_heads=4, num_key_value_heads=2, head_dim=8, max_position_embeddings=64,
+                         tie_word_embeddings=False)
+    AutoModelForCausalLM.from_config(config, torch_dtype=torch.float32).save_pretrained(directory)
+    return str(directory)
+
+
+def add_lora(model: torch.nn.Module) -&gt; None:
+    &quot;&quot;&quot;Automodel-style parameter names (`&lt;linear&gt;.lora_A.weight`), applied through a forward hook.&quot;&quot;&quot;
+    targets = [(name, m) for name, m in model.named_modules()
+               if isinstance(m, torch.nn.Linear) and name.endswith(&quot;_proj&quot;)]
+    for _, linear in targets:
+        linear.lora_A = torch.nn.Linear(linear.in_features, RANK, bias=False)
+        linear.lora_B = torch.nn.Linear(RANK, linear.out_features, bias=False)
+        torch.nn.init.normal_(linear.lora_B.weight, std=0.05)  # nonzero, so lora_A gets a gradient too
+        linear.register_forward_hook(lambda m, args, out: out + (ALPHA / RANK) * m.lora_B(m.lora_A(args[0])))
+    model.requires_grad_(False)
+    for _, linear in targets:
+        linear.lora_A.weight.requires_grad_(True)
+        linear.lora_B.weight.requires_grad_(True)
+
+
+def token_logprobs(model, input_ids) -&gt; torch.Tensor:
+    logits = model(input_ids=input_ids).logits
+    picked = logits.log_softmax(-1)[:, :-1].gather(-1, input_ids[:, 1:, None])[..., 0]
+    return torch.cat([torch.zeros(input_ids.shape[0], 1), picked], dim=1)  # NeMo&#x27;s layout: 0 at position 0</code></pre></figure><p>A batch shaped like NeMo's: prompts of different lengths, responses of different lengths with padding, one
+    masked-out sample, one zero advantage, previous log-probs equal to the current ones (as NeMo recomputes them),
+    and reference log-probs perturbed enough that the KL term and the clipping are active.</p><figure class="code"><figcaption><span>test_reconstruct_cpu.py — make_batch</span><button type="button" class="copy">Copy</button></figcaption><pre><code>def make_batch(model, generator) -&gt; dict:
+    input_ids = torch.randint(0, 64, (ROWS, WIDTH), generator=generator)
+    lengths = torch.tensor([12, 10, 9, 12, 7, 11])
+    prompt = torch.tensor([3, 4, 3, 5, 2, 4])
+    positions = torch.arange(WIDTH)
+    token_mask = ((positions &gt;= prompt[:, None]) &amp; (positions &lt; lengths[:, None])).float()
+    advantages = torch.tensor([1.2, -0.8, 0.0, 0.5, -1.1, 0.3])[:, None].expand(ROWS, WIDTH).clone()
+    with torch.no_grad():
+        current = token_logprobs(model, input_ids)
+    noise = lambda scale: scale * torch.randn(current.shape, generator=generator)  # noqa: E731
+    return {
+        &quot;input_ids&quot;: input_ids, &quot;input_lengths&quot;: lengths, &quot;token_mask&quot;: token_mask,
+        &quot;sample_mask&quot;: torch.tensor([1.0, 1, 1, 1, 0, 1]),  # one masked sample
+        &quot;advantages&quot;: advantages,
+        &quot;prev_logprobs&quot;: current,  # NeMo recomputes these at the current weights
+        &quot;generation_logprobs&quot;: current + noise(0.05),
+        &quot;reference_policy_logprobs&quot;: current + noise(0.3),
+    }</code></pre></figure><p>One update in the stand-in, with the recorder's three calls in the same places as in the patched worker:
+    construct, backward over two microbatches, <code>before_clipping</code>, clip, step,
+    <code>after_step</code>.</p><figure class="code"><figcaption><span>test_reconstruct_cpu.py — stand_in_update</span><button type="button" class="copy">Copy</button></figcaption><pre><code>def stand_in_update(model, optimizer, train_data: dict, loss_fn, master_config, log_dir: Path, step: int) -&gt; None:
+    from nemo_rl.distributed.batched_data_dict import BatchedDataDict
+    from nemo_rl.utils import update_log
+
+    directory = update_log.step_dir(log_dir, step)
+    update_log.save_batch(directory, BatchedDataDict(train_data), step=step, rewards=torch.rand(ROWS),
+                          group_ids=torch.tensor([0, 0, 0, 1, 1, 1]), master_config=master_config)
+    recorder = update_log.WorkerRecorder(str(directory), model=model, optimizer=optimizer, num_global_batches=1,
+                                         max_grad_norm=master_config.policy[&quot;max_grad_norm&quot;],
+                                         sampling_params=SimpleNamespace(temperature=1.0, top_p=1.0, top_k=None))
+    seqs = train_data[&quot;sample_mask&quot;].sum()
+    toks = (train_data[&quot;token_mask&quot;][:, 1:] * train_data[&quot;sample_mask&quot;][:, None]).sum()
+    optimizer.zero_grad()
+    for start in range(0, ROWS, MICRO):
+        micro = BatchedDataDict({k: v[start:start + MICRO] for k, v in train_data.items()})
+        loss, _ = loss_fn(next_token_logprobs=token_logprobs(model, micro[&quot;input_ids&quot;])[:, 1:], data=micro,
+                          global_valid_seqs=seqs, global_valid_toks=toks)
+        loss.backward()
+    recorder.before_clipping()
+    trainable = [p for p in model.parameters() if p.requires_grad]
+    grad_norm = torch.nn.utils.clip_grad_norm_(trainable, master_config.policy[&quot;max_grad_norm&quot;])
+    optimizer.step()
+    recorder.after_step(grad_norm)</code></pre></figure><p>The fixture runs three updates (the first from an empty optimizer state) with a small clipping threshold so
+    clipping is active, and the stock loss config from NeMo's GRPO recipe, which has a KL penalty.</p><figure class="code"><figcaption><span>test_reconstruct_cpu.py — the logged run</span><button type="button" class="copy">Copy</button></figcaption><pre><code>@pytest.fixture(scope=&quot;module&quot;)
+def logged_run(tmp_path_factory) -&gt; Path:
+    from nemo_rl.algorithms.loss.loss_functions import ClippedPGLossConfig, ClippedPGLossFn
+    from transformers import AutoModelForCausalLM
+
+    root = tmp_path_factory.mktemp(&quot;run&quot;)
+    model_dir = tiny_model(root / &quot;model&quot;)
+    model = AutoModelForCausalLM.from_pretrained(model_dir, torch_dtype=torch.float32, attn_implementation=&quot;sdpa&quot;)
+    add_lora(model)
+    loss_config = yaml.safe_load(STOCK.read_text())[&quot;loss_fn&quot;]
+    assert loss_config[&quot;reference_policy_kl_penalty&quot;] &gt; 0
+    loss_fn = ClippedPGLossFn(ClippedPGLossConfig(**loss_config))
+    optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=1e-2,
+                                  weight_decay=0.01, betas=(0.9, 0.999), eps=1e-8)
+    master_config = SimpleNamespace(
+        loss_fn=loss_config,
+        policy={&quot;model_name&quot;: model_dir, &quot;precision&quot;: &quot;float32&quot;, &quot;train_global_batch_size&quot;: ROWS,
+                &quot;train_micro_batch_size&quot;: MICRO, &quot;max_grad_norm&quot;: 0.05,  # small: clipping is active
+                &quot;optimizer&quot;: {&quot;name&quot;: &quot;torch.optim.AdamW&quot;}, &quot;generation&quot;: {&quot;temperature&quot;: 1.0},
+                &quot;dtensor_cfg&quot;: {&quot;lora_cfg&quot;: {&quot;dim&quot;: RANK, &quot;alpha&quot;: ALPHA, &quot;dropout&quot;: 0.0}}},
+    )
+    generator = torch.Generator().manual_seed(1)
+    log_dir = root / &quot;update_log&quot;
+    for step in (1, 2, 3):  # step 1 starts from an empty optimizer state, 2 and 3 from a running one
+        stand_in_update(model, optimizer, make_batch(model, generator), loss_fn, master_config, log_dir, step)
+    return log_dir</code></pre></figure><p>The tests: the log has every field; every update reconstructs to about float64 precision; per-rollout
+    gradients add up to the full gradient; and the comparison has teeth: flipping the advantages of one update
+    breaks its gradient check, while the optimizer-only check, which uses NeMo's logged gradient, still passes.</p><figure class="code"><figcaption><span>test_reconstruct_cpu.py — tests</span><button type="button" class="copy">Copy</button></figcaption><pre><code>def test_log_has_every_update(logged_run):
+    assert reconstruct.steps(logged_run) == [1, 2, 3]
+    batch, worker = reconstruct.load_step(logged_run, 2)
+    assert set(batch[&quot;data&quot;]) &gt;= {&quot;input_ids&quot;, &quot;token_mask&quot;, &quot;sample_mask&quot;, &quot;advantages&quot;, &quot;prev_logprobs&quot;,
+                                  &quot;generation_logprobs&quot;, &quot;reference_policy_logprobs&quot;}
+    assert batch[&quot;rewards&quot;].shape == batch[&quot;group_ids&quot;].shape == (ROWS,)
+    assert worker[&quot;optimizer_state_before&quot;] and all(worker[&quot;optimizer_state_before&quot;].values())
+    assert set(worker[&quot;weights_before&quot;]) == set(worker[&quot;gradient&quot;]) == set(worker[&quot;weights_after&quot;])
+    assert all(name.endswith((&quot;.lora_A.weight&quot;, &quot;.lora_B.weight&quot;)) for name in worker[&quot;weights_before&quot;])
+    first = reconstruct.load_step(logged_run, 1)[1]
+    assert not any(first[&quot;optimizer_state_before&quot;].values())  # fresh optimizer before the first update
+
+
+def test_reconstructs_every_update(logged_run):
+    results = reconstruct.reconstruct(logged_run)
+    print(reconstruct.format_table(results))
+    tolerances = {&quot;gradient&quot;: 1e-5, &quot;optimizer_step&quot;: 1e-5, &quot;whole_update&quot;: 1e-4, &quot;chain&quot;: 0.0, &quot;grad_norm&quot;: 1e-5}
+    for result in results:
+        assert result.failures(tolerances) == [], result
+        assert result.grad_norm is not None and not math.isnan(result.whole_update)
+    assert [r.chain for r in results] == [None, 0.0, 0.0]
+
+
+def test_rollout_gradients_add_up(logged_run):
+    batch, worker = reconstruct.load_step(logged_run, 2)
+    model = reconstruct.load_model(batch[&quot;policy&quot;], device=&quot;cpu&quot;)
+    params = reconstruct.attach_lora(model, worker[&quot;weights_before&quot;], batch[&quot;policy&quot;][&quot;lora_cfg&quot;])
+    full = reconstruct.loss_gradient(model, params, batch, worker)
+    rollouts = [reconstruct.loss_gradient(model, params, batch, worker, rows=[i]) for i in range(ROWS)]
+    names = list(full)
+    summed = {name: sum(g[name] for g in rollouts) for name in names}
+    assert reconstruct.relative_error(reconstruct._flat(summed, names), reconstruct._flat(full, names)) &lt; 1e-6
+
+
+def test_detects_a_wrong_batch(logged_run, tmp_path):
+    &quot;&quot;&quot;The comparison has teeth: flipping the advantages of one update must break its reconstruction.&quot;&quot;&quot;
+    import shutil
+
+    copy = tmp_path / &quot;update_log&quot;
+    shutil.copytree(logged_run, copy)
+    path = copy / &quot;step_000002&quot; / &quot;batch.pt&quot;
+    batch = torch.load(path, weights_only=False)
+    batch[&quot;data&quot;][&quot;advantages&quot;] = -batch[&quot;data&quot;][&quot;advantages&quot;]
+    torch.save(batch, path)
+    result = reconstruct.reconstruct(copy, step_numbers=[2])[0]
+    assert result.gradient &gt; 0.5 and result.optimizer_step &lt; 1e-5</code></pre></figure></section><section id="gpu-test"><h2>Test 2: the GPU test, a real NeMo run</h2><p>The real check. It runs NeMo-RL's own GRPO entry point (<code>examples/run_grpo.py</code>) with the patched
+    NeMo, on one GPU, for three updates, then reconstructs every update and holds it to the float32 tolerances. The
+    run's config starts from NeMo's smoke-test recipe and says what it changes and why.</p><figure class="code"><figcaption><span>configs/tiny_grpo_lora.yaml</span><button type="button" class="copy">Copy</button></figcaption><pre><code># The GPU test&#x27;s run: NeMo-RL&#x27;s own smoke recipe (Qwen3-0.6B on GSM8K) for 3 updates, with LoRA, in float32 so that
+# the reconstruction can be checked tightly. The update log directory is set on the command line
+# (grpo.update_log_dir=...). Changes from grpo_smoke.yaml:
+# - float32 training and generation (bfloat16 would leave ~1e-2 noise between NeMo&#x27;s batched and our computation);
+# - LoRA on the attention and MLP projections, with the plain PyTorch LoRA kernel (use_triton: false), as the
+#   NeMo LoRA recipes for small models do;
+# - 4 prompts x 4 completions per update, trained in 4 microbatches of 4, as one optimizer step;
+# - lr 1e-4 (LoRA), keeping the stock linear warmup, so the learning rate changes at every update;
+# - no validation, checkpoints, or W&amp;B.
+defaults: ../third_party/nemo-rl/examples/configs/grpo_smoke.yaml
+
+grpo:
+  num_prompts_per_step: 4
+  num_generations_per_prompt: 4
+  max_num_steps: 3
+  val_period: 0
+  val_at_start: false
+  val_at_end: false
+
+checkpointing:
+  enabled: false
+
+policy:
+  model_name: Qwen/Qwen3-0.6B
+  precision: float32
+  train_global_batch_size: 16  # = prompts x completions: one optimizer step per update (the log requires it)
+  train_micro_batch_size: 4
+  max_total_sequence_length: 512
+  dtensor_cfg:
+    lora_cfg:
+      enabled: true
+      match_all_linear: false
+      target_modules: [&quot;*_proj&quot;]
+      use_triton: false
+  sequence_packing:
+    enabled: false
+  optimizer:
+    kwargs:
+      lr: 1.0e-4
+
+logger:
+  wandb_enabled: false
+  tensorboard_enabled: false
+  monitor_gpus: false
+
+cluster:
+  gpus_per_node: 1
+  num_nodes: 1</code></pre></figure><figure class="code"><figcaption><span>tests/test_gpu_run.py</span><button type="button" class="copy">Copy</button></figcaption><pre><code>&quot;&quot;&quot;The real check: a 3-update NeMo-RL GRPO run (configs/tiny_grpo_lora.yaml) on one GPU with the patched NeMo, then
+every logged update is reconstructed from the log alone and compared with what NeMo did. Skipped without a GPU.
+
+    ./scripts/test_gpu.sh                   # about 15 minutes, most of it NeMo starting up
+
+Set NEMO_UPDATE_LOG_RUN to an existing run directory to only redo the reconstruction.
+&quot;&quot;&quot;
+
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+import torch
+
+from nemo_update_log import reconstruct
+
+ROOT = Path(__file__).resolve().parents[1]
+NEMO = ROOT / &quot;third_party&quot; / &quot;nemo-rl&quot;
+CONFIG = ROOT / &quot;configs&quot; / &quot;tiny_grpo_lora.yaml&quot;
+STEPS = 3
+
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason=&quot;needs a GPU&quot;)
+
+
+@pytest.fixture(scope=&quot;module&quot;)
+def run_dir() -&gt; Path:
+    if os.environ.get(&quot;NEMO_UPDATE_LOG_RUN&quot;):
+        return Path(os.environ[&quot;NEMO_UPDATE_LOG_RUN&quot;])
+    out = ROOT / &quot;runs&quot; / f&quot;gpu-test-{time.strftime(&#x27;%Y%m%d-%H%M%S&#x27;)}&quot;
+    out.mkdir(parents=True)
+    command = [sys.executable, &quot;examples/run_grpo.py&quot;, &quot;--config&quot;, str(CONFIG),
+               f&quot;++grpo.update_log_dir={out / &#x27;update_log&#x27;}&quot;, f&quot;logger.log_dir={out / &#x27;logs&#x27;}&quot;]
+    print(&quot; &quot;.join(command), flush=True)
+    subprocess.run(command, cwd=NEMO, check=True)
+    return out
+
+
+def test_every_update_is_logged(run_dir):
+    assert reconstruct.steps(run_dir / &quot;update_log&quot;) == list(range(1, STEPS + 1))
+
+
+def test_updates_reconstruct(run_dir):
+    results = reconstruct.reconstruct(run_dir / &quot;update_log&quot;, device=&quot;cuda&quot;)
+    table = reconstruct.format_table(results)
+    print(table)
+    (run_dir / &quot;reconstruction.txt&quot;).write_text(table + &quot;\n&quot;)
+    failures = [f&quot;step {r.step}: {f}&quot; for r in results for f in r.failures(reconstruct.DEFAULT_TOLERANCES)]
+    assert not failures, &quot;\n&quot;.join([table, *failures])</code></pre></figure><p>Two ways to run it: on your own GPU, or on a rented H100 in NVIDIA's NeMo-RL container, for machines
+    whose driver is too old for NeMo's CUDA 13 build.</p><figure class="code"><figcaption><span>scripts/test_gpu.sh</span><button type="button" class="copy">Copy</button></figcaption><pre><code>#!/usr/bin/env bash
+# The GPU test (tests/test_gpu_run.py): a real 3-update NeMo-RL GRPO run on one GPU, then its reconstruction, followed
+# by the CPU test. About 15 minutes, most of it NeMo starting up. Needs an NVIDIA driver &gt;= 580 (CUDA 13); without
+# one, use scripts/modal_gpu_test.py. On a cluster, wrap this in your scheduler (e.g. srun --gres=gpu:1).
+set -euo pipefail
+source &quot;$(dirname &quot;$0&quot;)/env.sh&quot;
+cd &quot;$ROOT&quot; &amp;&amp; PYTHONUNBUFFERED=1 python -m pytest -s -q tests/test_gpu_run.py tests/test_reconstruct_cpu.py &quot;$@&quot;</code></pre></figure><figure class="code"><figcaption><span>scripts/modal_gpu_test.py</span><button type="button" class="copy">Copy</button></figcaption><pre><code>&quot;&quot;&quot;The GPU test (tests/test_gpu_run.py) on a Modal H100, for machines whose GPU driver is too old for NeMo-RL v0.7.0&#x27;s
+CUDA 13 build.
+
+    modal run scripts/modal_gpu_test.py          # ~30 min the first time (the 18 GB image is pulled), then ~15 min
+
+The image is NVIDIA&#x27;s own NeMo-RL v0.7.0 container (nvcr.io/nvidia/nemo-rl:v0.7.0: NeMo in /opt/nemo-rl, its
+environment and the GPU workers&#x27; environments prebuilt), with this repository&#x27;s patch applied to /opt/nemo-rl by
+`git apply`, as setup.sh does to the submodule. The container&#x27;s NeMo commit (19244a09, release branch r0.7.0) differs
+from the v0.7.0 tag only in documentation and the version string. Both NeMo&#x27;s main process and its workers import
+nemo_rl from /opt/nemo-rl, so both run the patched code. Its prebuilt kernels target Hopper and Blackwell, hence H100.
+
+This repository&#x27;s code is mounted at /repo at run time, with /repo/third_party/nemo-rl pointing at /opt/nemo-rl, so
+the test runs unchanged. The run folder (update log, NeMo logs, reconstruction.txt) is kept on the Modal volume
+`nemo-update-log-runs`: `modal volume get nemo-update-log-runs &lt;run&gt; &lt;local dir&gt;`.
+&quot;&quot;&quot;
+
+import subprocess
+from pathlib import Path
+
+import modal
+
+ROOT = Path(__file__).resolve().parents[1]
+PATCH = ROOT / &quot;patches&quot; / &quot;nemo-rl-v0.7.0-update-log.patch&quot;
+
+image = (
+    modal.Image.from_registry(&quot;nvcr.io/nvidia/nemo-rl:v0.7.0&quot;)
+    .entrypoint([])
+    .add_local_file(PATCH, &quot;/tmp/update-log.patch&quot;, copy=True)
+    .run_commands(
+        &quot;cd /opt/nemo-rl &amp;&amp; git apply /tmp/update-log.patch &amp;&amp; git status --short&quot;,
+        &quot;mkdir -p /repo/third_party &amp;&amp; ln -s /opt/nemo-rl /repo/third_party/nemo-rl&quot;,
+        &quot;python -c &#x27;import pytest&#x27; 2&gt;/dev/null || uv pip install --python /opt/nemo_rl_venv/bin/python pytest&quot;,
+    )
+    .env({&quot;HF_HOME&quot;: &quot;/vol/hf&quot;, &quot;PYTHONUNBUFFERED&quot;: &quot;1&quot;, &quot;PYTHONPATH&quot;: &quot;/repo&quot;})
+    .add_local_dir(ROOT / &quot;nemo_update_log&quot;, &quot;/repo/nemo_update_log&quot;, ignore=[&quot;**/__pycache__&quot;])
+    .add_local_dir(ROOT / &quot;tests&quot;, &quot;/repo/tests&quot;, ignore=[&quot;**/__pycache__&quot;])
+    .add_local_dir(ROOT / &quot;configs&quot;, &quot;/repo/configs&quot;)
+)
+runs = modal.Volume.from_name(&quot;nemo-update-log-runs&quot;, create_if_missing=True)
+hf = modal.Volume.from_name(&quot;nemo-update-log-hf&quot;, create_if_missing=True)
+app = modal.App(&quot;nemo-update-log-gpu-test&quot;, image=image)
+
+
+@app.function(gpu=&quot;H100&quot;, cpu=8, memory=65536, timeout=2 * 3600, volumes={&quot;/repo/runs&quot;: runs, &quot;/vol/hf&quot;: hf})
+def gpu_test() -&gt; int:
+    subprocess.run([&quot;nvidia-smi&quot;, &quot;--query-gpu=name,driver_version&quot;, &quot;--format=csv,noheader&quot;], check=False)
+    try:
+        return subprocess.run([&quot;python&quot;, &quot;-m&quot;, &quot;pytest&quot;, &quot;-v&quot;, &quot;-s&quot;, &quot;-rA&quot;, &quot;-p&quot;, &quot;no:cacheprovider&quot;,
+                               &quot;tests/test_gpu_run.py&quot;, &quot;tests/test_reconstruct_cpu.py&quot;], cwd=&quot;/repo&quot;).returncode
+    finally:
+        runs.commit()
+        hf.commit()
+
+
+@app.local_entrypoint()
+def main() -&gt; None:
+    code = gpu_test.remote()
+    print(f&quot;pytest exit code {code}&quot;)
+    raise SystemExit(code)</code></pre></figure><figure class="code"><figcaption><span>scripts/test_cpu.sh</span><button type="button" class="copy">Copy</button></figcaption><pre><code>#!/usr/bin/env bash
+# The CPU test: log format and reconstruction on a tiny model (seconds; fine on a login node).
+set -euo pipefail
+source &quot;$(dirname &quot;$0&quot;)/env.sh&quot;
+cd &quot;$ROOT&quot; &amp;&amp; python -m pytest -q tests/test_reconstruct_cpu.py &quot;$@&quot;</code></pre></figure></section><section id="limits"><h2>What it does not do, and what is not yet verified</h2><ul>
+    <li><b>Tested on one setup.</b> Both tests pass on NeMo-RL v0.7.0 (NVIDIA's container plus the patch), one
+    H100, Qwen3-0.6B with LoRA, float32, three updates: the gradient reconstructs to about 1.5e-6 relative error and
+    the whole update to about 1e-5. bfloat16 runs, several GPUs and other models are untested.</li>
+    <li><b>LoRA only, in practice.</b> Only trainable parameters are logged. Full fine-tuning would log the whole
+    model several times per update.</li>
+    <li><b>One optimizer step per update</b>, synchronous GRPO, no dynamic sampling, the DTensor V2 worker: anything
+    else is refused with a message.</li>
+    <li><b>Hugging Face model implementations.</b> NeMo's Automodel has its own implementations of some
+    architectures (Llama, Qwen2, ...), with different module names; the reconstruction then stops. Qwen3 dense and
+    OLMo-2 use Hugging Face's.</li>
+    <li><b>Needs a recent GPU driver.</b> NeMo-RL v0.7.0 is built for CUDA 13 (driver 580 or newer); the GPU test
+    runs on Modal in NVIDIA's container for that reason.</li>
+    <li><b>NeMo v0.7.0 only.</b> v0.8.0 renames the worker and the config section and moves configs to pydantic; the
+    port is mechanical.</li>
+    </ul></section></main>
+<footer>Generated by docs/build_walkthrough.py from the working tree of the repository.</footer>
+<script>{
+for (const b of document.querySelectorAll('.copy')) b.addEventListener('click', async () => {
+  const text = b.closest('figure').querySelector('code').innerText;
+  try { await navigator.clipboard.writeText(text); b.textContent = 'Copied'; }
+  catch { b.textContent = 'Select and copy'; }
+  setTimeout(() => (b.textContent = 'Copy'), 1500);
+});
+}</script></body></html>

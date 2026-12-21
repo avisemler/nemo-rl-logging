@@ -114,36 +114,40 @@ def set_lora(params: dict[str, torch.nn.Parameter], weights: dict[str, torch.Ten
 
 # 1. the gradient --------------------------------------------------------------------------------------------------
 def loss_gradient(model: torch.nn.Module, params: dict[str, torch.nn.Parameter], batch: dict, worker: dict, *,
-                  micro_batch_size: int | None = None) -> dict[str, torch.Tensor]:
-    """The gradient of NeMo's loss on the logged batch, at the model's current LoRA weights, float32 on CPU."""
-    from nemo_rl.algorithms.logits_sampling_utils import TrainingSamplingParams
+                  rows: list[int] | None = None, micro_batch_size: int | None = None) -> dict[str, torch.Tensor]:
+    """The gradient of NeMo's loss on the logged batch, at the model's current LoRA weights, float32 on CPU.
+
+    With `rows`, only those rollouts' part of the loss: the loss is a sum over rollouts with whole-batch normalizers,
+    so the per-rollout gradients (`rows=[i]` for each i) add up to the full gradient."""
     from nemo_rl.algorithms.loss.loss_functions import ClippedPGLossConfig, ClippedPGLossFn
-    from nemo_rl.algorithms.loss.utils import prepare_loss_input
     from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 
     device = next(model.parameters()).device
     loss_fn = ClippedPGLossFn(ClippedPGLossConfig(**batch["loss_fn"]))
-    sampling = TrainingSamplingParams(**worker["sampling_params"]) if worker.get("sampling_params") else None
+    sampling = worker.get("sampling_params") or {}
+    if sampling.get("top_k") not in (None, -1) or sampling.get("top_p", 1.0) != 1.0:
+        raise NotImplementedError("top-k / top-p sampling: the training log-probabilities would need NeMo's filtering")
+    temperature = sampling.get("temperature", 1.0)
     data = {key: value.to(device) for key, value in batch["data"].items()}
     # NeMo's normalizers for one global batch (nemo_rl/models/automodel/data.py: process_global_batch)
     global_valid_seqs = data["sample_mask"].sum()
     global_valid_toks = (data["token_mask"][:, 1:] * data["sample_mask"].unsqueeze(-1)).sum()
+    if rows is not None:
+        data = {key: value[rows] for key, value in data.items()}
 
-    rows = data["input_ids"].shape[0]
     size = micro_batch_size or batch["policy"]["train_micro_batch_size"]
     for p in params.values():
         p.grad = None
-    for start in range(0, rows, size):
+    for start in range(0, data["input_ids"].shape[0], size):
         micro = BatchedDataDict({key: value[start:start + size] for key, value in data.items()})
         input_ids = micro["input_ids"]
         positions = torch.arange(input_ids.shape[1], device=device).expand_as(input_ids)
         logits = model(input_ids=input_ids, attention_mask=torch.ones_like(input_ids), position_ids=positions,
                        use_cache=False).logits
-        if sampling is not None and sampling.temperature != 1.0:
-            logits = logits / sampling.temperature  # NeMo scales before the loss (automodel/train.py)
-        loss_input, micro = prepare_loss_input(logits, micro, loss_fn, sampling_params=sampling)
-        loss, _ = loss_fn(data=micro, global_valid_seqs=global_valid_seqs, global_valid_toks=global_valid_toks,
-                          **loss_input)
+        logits = logits[:, :-1].float() / temperature  # NeMo scales by the temperature before the loss
+        logprobs = logits.log_softmax(-1).gather(-1, input_ids[:, 1:, None])[..., 0]  # position k predicts token k+1
+        loss, _ = loss_fn(next_token_logprobs=logprobs, data=micro, global_valid_seqs=global_valid_seqs,
+                          global_valid_toks=global_valid_toks)
         loss.backward()  # the loss is already normalized by whole-batch counts: microbatch gradients add up
     return {name: p.grad.detach().float().cpu().clone() for name, p in params.items()}
 
@@ -155,24 +159,26 @@ _ADAMW_ARGS = ("lr", "betas", "eps", "weight_decay", "amsgrad", "maximize")
 def optimizer_step(weights: dict[str, torch.Tensor], state: dict[str, dict], gradient: dict[str, torch.Tensor],
                    hyper: dict, max_grad_norm: float | None) -> tuple[dict[str, torch.Tensor], float]:
     """Clip `gradient` to `max_grad_norm` (as torch.nn.utils.clip_grad_norm_) and take one AdamW step from
-    `weights` with optimizer state `state` (empty for the first step). Returns (new weights, norm before clipping)."""
+    `weights` with optimizer state `state` (empty for the first step). Returns (new weights, norm before clipping).
+
+    Computed in the logged weights' own dtype (float32), as NeMo's optimizer does. That matters: an update is about
+    1e-5 per weight, so NeMo rounding the new weights to float32 already changes the update by about 1e-4 relative
+    where the weights are large (LoRA's A matrices); a float64 step would not reproduce that rounding."""
     if hyper["class"].rsplit(".", 1)[-1] != "AdamW":
         raise NotImplementedError(f"optimizer {hyper['class']}: only AdamW is supported")
     names = list(weights)
-    params = [torch.nn.Parameter(weights[n].double().clone()) for n in names]
+    params = [torch.nn.Parameter(weights[n].clone()) for n in names]
     for p, n in zip(params, names, strict=True):
-        p.grad = gradient[n].double().clone()
+        p.grad = gradient[n].to(p.dtype).clone()
     norm = float(torch.nn.utils.clip_grad_norm_(params, max_grad_norm if max_grad_norm is not None else math.inf))
     kwargs = {key: hyper[key] for key in _ADAMW_ARGS if key in hyper}
     kwargs["betas"] = tuple(kwargs.get("betas", (0.9, 0.999)))
-    optimizer = torch.optim.AdamW(params, foreach=False, **kwargs)
+    optimizer = torch.optim.AdamW(params, **kwargs)
     for p, n in zip(params, names, strict=True):
         if state[n]:
-            optimizer.state[p] = {k: (v.double().clone() if isinstance(v, torch.Tensor) and k != "step"
-                                      else v.clone() if isinstance(v, torch.Tensor) else v)
-                                  for k, v in state[n].items()}
+            optimizer.state[p] = {k: v.clone() if isinstance(v, torch.Tensor) else v for k, v in state[n].items()}
     optimizer.step()
-    return {n: p.detach().float() for n, p in zip(names, params, strict=True)}, norm
+    return {n: p.detach() for n, p in zip(names, params, strict=True)}, norm
 
 
 # Comparing --------------------------------------------------------------------------------------------------------

@@ -1,5 +1,5 @@
 diff --git a/nemo_rl/algorithms/grpo.py b/nemo_rl/algorithms/grpo.py
-index 76d75c824..9c053c05b 100644
+index 76d75c824..f82e8e24e 100644
 --- a/nemo_rl/algorithms/grpo.py
 +++ b/nemo_rl/algorithms/grpo.py
 @@ -106,6 +106,7 @@ from nemo_rl.utils.logger import (
@@ -39,7 +39,16 @@ index 76d75c824..9c053c05b 100644
      timer = Timer()
      timeout = TimeoutChecker(
          timeout=master_config.checkpointing["checkpoint_must_save_by"],
-@@ -2726,6 +2742,19 @@ def grpo_train(
+@@ -2697,6 +2713,8 @@ def grpo_train(
+                         logprobs_policy=train_data["prev_logprobs"],
+                         logprobs_reference=train_data.get("reference_policy_logprobs"),
+                     )
++                    # nemo-update-log: each rollout's GRPO group, numbered as the advantage estimator forms them
++                    group_ids = torch.unique(prompt_ids_for_adv, dim=0, return_inverse=True)[1]
+                     del prompt_ids_for_adv
+ 
+                     # Log rewards and advantages information
+@@ -2726,6 +2744,21 @@ def grpo_train(
                      policy.prepare_for_training()  # set model train and reload optim to GPU
                      POLICY_GENERATION_STALE = True
  
@@ -50,6 +59,8 @@ index 76d75c824..9c053c05b 100644
 +                        step_log_dir,
 +                        train_data,
 +                        step=total_steps + 1,
++                        rewards=rewards,
++                        group_ids=group_ids,
 +                        master_config=master_config,
 +                    )
 +                    policy.run_all_workers_single_data(
@@ -59,7 +70,7 @@ index 76d75c824..9c053c05b 100644
                  print("▶ Training policy...", flush=True)
                  with timer.time("policy_training"):
                      train_results = policy.train(
-@@ -2734,6 +2763,11 @@ def grpo_train(
+@@ -2734,6 +2767,11 @@ def grpo_train(
                          timer=timer,
                      )
  
@@ -71,7 +82,7 @@ index 76d75c824..9c053c05b 100644
                  # Recompute KV scales after policy training if needed
                  if sync_kv_scales:
                      with timer.time("recompute_kv_scales"):
-@@ -3356,6 +3390,8 @@ def async_grpo_train(
+@@ -3356,6 +3394,8 @@ def async_grpo_train(
          master_config: Master configuration
          max_trajectory_age_steps: Maximum age (in training steps) for trajectories to be used in training
      """
@@ -142,10 +153,10 @@ index 944fedc52..2f451012d 100644
          weights_path: str,
 diff --git a/nemo_rl/utils/update_log.py b/nemo_rl/utils/update_log.py
 new file mode 100644
-index 000000000..8a3ddec37
+index 000000000..cc67eb00f
 --- /dev/null
 +++ b/nemo_rl/utils/update_log.py
-@@ -0,0 +1,158 @@
+@@ -0,0 +1,168 @@
 +# Added by the nemo-update-log patch (not part of upstream NeMo-RL).
 +"""Logs, for every GRPO update, everything needed to recompute that update offline.
 +
@@ -154,7 +165,8 @@ index 000000000..8a3ddec37
 +
 +- `batch.pt`, from the main process just before `policy.train`: every tensor of the training batch exactly as the
 +  policy trains on it (input ids, lengths, token and sample masks, advantages, generation / previous / reference
-+  log-probabilities), the loss config, and the policy settings the update depends on.
++  log-probabilities), each rollout's reward and GRPO group, the loss config, and the policy settings the update
++  depends on.
 +- `worker.pt`, from the policy workers (gathered to rank 0): the trainable weights before and after the update, the
 +  gradient before clipping, the optimizer state before the update, the optimizer hyperparameters and learning rate
 +  actually used, the gradient-clipping threshold and the gradient norm NeMo computed, and the sampling parameters the
@@ -186,13 +198,20 @@ index 000000000..8a3ddec37
 +
 +
 +def _plain(value: Any) -> Any:
-+    """A JSON-safe copy of a config section (drops anything JSON cannot hold, as a string)."""
-+    return json.loads(json.dumps(value, default=str))
++    """A JSON-safe copy of a config section.
++
++    Pydantic configs (e.g. the loss config) become dicts; anything else JSON cannot hold becomes its string.
++    """
++    return json.loads(json.dumps(value, default=lambda v: v.model_dump() if hasattr(v, "model_dump") else str(v)))
 +
 +
 +# Main process -----------------------------------------------------------------------------------------------------
-+def save_batch(directory: Path, train_data, *, step: int, master_config) -> None:
-+    """Write the training batch of update `step` and the config it is trained with."""
++def save_batch(directory: Path, train_data, *, step: int, rewards: torch.Tensor, group_ids: torch.Tensor,
++               master_config) -> None:
++    """Write the training batch of update `step`, its rewards and groups, and the config it is trained with.
++
++    Rollouts with the same group id share a prompt; their advantages were computed within the group.
++    """
 +    directory.mkdir(parents=True, exist_ok=True)
 +    tensors, other_keys = {}, []
 +    for key in train_data.keys():
@@ -206,6 +225,8 @@ index 000000000..8a3ddec37
 +        "format_version": FORMAT_VERSION,
 +        "step": step,
 +        "data": tensors,
++        "rewards": rewards.detach().cpu().clone(),
++        "group_ids": group_ids.detach().cpu().clone(),
 +        "non_tensor_keys": other_keys,
 +        "loss_fn": _plain(master_config.loss_fn),
 +        "policy": _plain({

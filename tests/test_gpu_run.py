@@ -1,7 +1,7 @@
 """The real check: a 3-update NeMo-RL GRPO run (configs/tiny_grpo_lora.yaml) on one GPU with the patched NeMo, then
 every logged update is reconstructed from the log alone and compared with what NeMo did. Skipped without a GPU.
 
-    sbatch scripts/test_gpu.sbatch          # about 15 minutes on one L40, most of it NeMo starting up
+    ./scripts/test_gpu.sh                   # about 15 minutes, most of it NeMo starting up
 
 Set NEMO_UPDATE_LOG_RUN to an existing run directory to only redo the reconstruction.
 """
@@ -9,6 +9,7 @@ Set NEMO_UPDATE_LOG_RUN to an existing run directory to only redo the reconstruc
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -28,10 +29,10 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a G
 def run_dir() -> Path:
     if os.environ.get("NEMO_UPDATE_LOG_RUN"):
         return Path(os.environ["NEMO_UPDATE_LOG_RUN"])
-    out = ROOT / "runs" / f"gpu-test-{os.environ.get('SLURM_JOB_ID', os.getpid())}"
+    out = ROOT / "runs" / f"gpu-test-{time.strftime('%Y%m%d-%H%M%S')}"
     out.mkdir(parents=True)
     command = [sys.executable, "examples/run_grpo.py", "--config", str(CONFIG),
-               f"grpo.update_log_dir={out / 'update_log'}", f"logger.log_dir={out / 'logs'}"]
+               f"++grpo.update_log_dir={out / 'update_log'}", f"logger.log_dir={out / 'logs'}"]
     print(" ".join(command), flush=True)
     subprocess.run(command, cwd=NEMO, check=True)
     return out
